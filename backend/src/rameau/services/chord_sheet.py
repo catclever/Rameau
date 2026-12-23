@@ -943,6 +943,7 @@ _HTML_STYLE = """\
   --burgundy: #722F37;
   --burgundy-dark: #542027;
   --burgundy-soft: #F4E8EA;
+  --teal: #2F6E62;
   --parchment: #FAF7F2;
   --card: #FFFFFF;
   --ink: #231F20;
@@ -1013,7 +1014,7 @@ h1 {
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 10px 14px;
-  margin-bottom: 24px;
+  margin-bottom: 18px;
   box-shadow: 0 4px 16px rgba(35, 31, 32, 0.06);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 13px;
@@ -1099,6 +1100,88 @@ select.capo-select {
   color: var(--muted);
   cursor: pointer;
   user-select: none;
+}
+.voicing-section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 18px 16px;
+  margin-bottom: 18px;
+  box-shadow: 0 2px 10px rgba(35, 31, 32, 0.04);
+}
+.voicing-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.voicing-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--burgundy);
+}
+.voicing-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+.voicing-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+  gap: 10px;
+}
+.voicing-strip.is-piano {
+  grid-template-columns: repeat(auto-fill, minmax(192px, 1fr));
+}
+.voicing-card {
+  background: var(--parchment);
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s, transform 0.15s;
+}
+.voicing-card svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+}
+.voicing-card.is-active-voicing {
+  border-color: var(--burgundy);
+  background: #F9EFF1;
+  box-shadow: 0 0 0 2px rgba(114, 47, 55, 0.22);
+  transform: translateY(-1px);
+}
+.voicing-card.is-hovered-voicing {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 2px rgba(47, 110, 98, 0.24);
+}
+.voicing-popover {
+  position: fixed;
+  z-index: 40;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  background: #FFFFFF;
+  border: 1.5px solid var(--burgundy);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 10px 26px rgba(35, 31, 32, 0.18);
+}
+.voicing-popover.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+.voicing-popover svg {
+  display: block;
 }
 .credits {
   margin: 0 0 18px;
@@ -1217,15 +1300,32 @@ select.capo-select {
   margin: 0;
   padding: 3px 9px;
 }
+@media (hover: none) {
+  .voicing-popover { display: none !important; }
+}
 @media (max-width: 600px) {
   .page { padding: 16px 12px 48px; }
   .sheet-body { padding: 16px; }
   .toolbar { position: static; }
+  .voicing-strip { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
 }
 @media print {
   body { background: #FFFFFF; }
-  .toolbar, .audio-bar { display: none !important; }
+  .toolbar, .audio-bar, .voicing-popover { display: none !important; }
   .page { max-width: none; padding: 0; }
+  .voicing-section {
+    box-shadow: none;
+    border: 1px solid var(--border);
+    padding: 10px 12px;
+    margin-bottom: 14px;
+    break-inside: avoid;
+  }
+  .voicing-card {
+    background: #FFFFFF;
+    box-shadow: none !important;
+    transform: none !important;
+    break-inside: avoid;
+  }
   .sheet-body {
     border: none;
     box-shadow: none;
@@ -1276,6 +1376,14 @@ _HTML_SCRIPT = r"""(function () {
   };
 
   function mod12(n) { return ((n % 12) + 12) % 12; }
+
+  function escXml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
   function parseKey(key) {
     if (!key) return null;
@@ -1332,8 +1440,566 @@ _HTML_SCRIPT = r"""(function () {
     return newRoot + m[3];
   }
 
+  // --- Self-contained Tri-Instrument Voicing Engine & SVG Renderers ---
+  const G_OPEN_MIDI = [40, 45, 50, 55, 59, 64];
+  const U_OPEN_MIDI = [67, 60, 64, 69];
+  const INTERVALS = {
+    "":[0,4,7], m:[0,3,7], "7":[0,4,7,10], maj7:[0,4,7,11], m7:[0,3,7,10],
+    "m(maj7)":[0,3,7,11], dim:[0,3,6], dim7:[0,3,6,9], m7b5:[0,3,6,10],
+    aug:[0,4,8], aug7:[0,4,8,10], sus2:[0,2,7], sus4:[0,5,7],
+    "6":[0,4,7,9], m6:[0,3,7,9], "9":[0,4,7,10,2], maj9:[0,4,7,11,2],
+    m9:[0,3,7,10,2], add9:[0,4,7,2], "5":[0,7]
+  };
+  const G_OPEN = {
+    "0:":[[null,3,2,0,1,0],[null,3,2,null,1,null]],
+    "0:maj7":[[null,3,2,0,0,0],[null,3,2,null,null,null]],
+    "0:7":[[null,3,2,3,1,0],[null,3,2,4,1,null]],
+    "0:add9":[[null,3,2,0,3,0],[null,2,1,null,3,null]],
+    "0:6":[[null,3,2,2,1,0],[null,3,2,4,1,null]],
+    "9:":[[null,0,2,2,2,0],[null,null,1,2,3,null]],
+    "9:m":[[null,0,2,2,1,0],[null,null,2,3,1,null]],
+    "9:7":[[null,0,2,0,2,0],[null,null,2,null,3,null]],
+    "9:m7":[[null,0,2,0,1,0],[null,null,2,null,1,null]],
+    "9:maj7":[[null,0,2,1,2,0],[null,null,2,1,3,null]],
+    "9:sus2":[[null,0,2,2,0,0],[null,null,2,3,null,null]],
+    "9:sus4":[[null,0,2,2,3,0],[null,null,1,2,3,null]],
+    "9:6":[[null,0,2,2,2,2],[null,null,1,1,1,1],[2,2,5]],
+    "7:":[[3,2,0,0,0,3],[2,1,null,null,null,3]],
+    "7:7":[[3,2,0,0,0,1],[3,2,null,null,null,1]],
+    "7:maj7":[[3,2,0,0,0,2],[3,1,null,null,null,2]],
+    "7:6":[[3,2,0,0,0,0],[2,1,null,null,null,null]],
+    "7:sus4":[[3,null,0,0,1,3],[2,null,null,null,1,3]],
+    "4:":[[0,2,2,1,0,0],[null,2,3,1,null,null]],
+    "4:m":[[0,2,2,0,0,0],[null,2,3,null,null,null]],
+    "4:7":[[0,2,0,1,0,0],[null,2,null,1,null,null]],
+    "4:m7":[[0,2,0,0,0,0],[null,2,null,null,null,null]],
+    "4:maj7":[[0,2,1,1,0,0],[null,3,1,2,null,null]],
+    "4:sus4":[[0,2,2,2,0,0],[null,1,2,3,null,null]],
+    "4:6":[[0,2,2,1,2,0],[null,2,3,1,4,null]],
+    "2:":[[null,null,0,2,3,2],[null,null,null,1,3,2]],
+    "2:m":[[null,null,0,2,3,1],[null,null,null,2,3,1]],
+    "2:7":[[null,null,0,2,1,2],[null,null,null,2,1,3]],
+    "2:m7":[[null,null,0,2,1,1],[null,null,null,2,1,1],[1,4,5]],
+    "2:maj7":[[null,null,0,2,2,2],[null,null,null,1,1,1],[2,3,5]],
+    "2:sus2":[[null,null,0,2,3,0],[null,null,null,1,3,null]],
+    "2:sus4":[[null,null,0,2,3,3],[null,null,null,1,2,3]],
+    "2:6":[[null,null,0,2,0,2],[null,null,null,1,null,2]],
+    "2:m6":[[null,null,0,2,0,1],[null,null,null,2,null,1]],
+    "5:maj7":[[null,null,3,2,1,0],[null,null,3,2,1,null]],
+    "11:7":[[null,2,1,2,0,2],[null,2,1,3,null,4]],
+    "0:/7":[[3,3,2,0,1,0],[3,4,2,null,1,null]],
+    "0:/4":[[0,3,2,0,1,0],[null,3,2,null,1,null]],
+    "7:/11":[[null,2,0,0,0,3],[null,1,null,null,null,3]],
+    "7:/6":[[2,null,0,0,0,3],[1,null,null,null,null,3]],
+    "2:/6":[[2,null,0,2,3,2],[1,null,null,2,4,3]],
+    "5:/0":[[null,3,3,2,1,1],[null,3,4,2,1,1],[1,4,5]],
+    "9:m/7":[[3,null,2,2,1,0],[3,null,2,4,1,null]],
+    "4:m/11":[[null,2,2,0,0,0],[null,2,3,null,null,null]],
+    "7:7/11":[[null,2,0,0,0,1],[null,2,null,null,null,1]]
+  };
+  const G_E = {
+    "":[[0,2,2,1,0,0],[1,3,4,2,1,1],[0,0,5]],
+    m:[[0,2,2,0,0,0],[1,3,4,1,1,1],[0,0,5]],
+    "7":[[0,2,0,1,0,0],[1,3,1,2,1,1],[0,0,5]],
+    maj7:[[0,null,1,1,0,null],[1,null,3,4,2,null]],
+    m7:[[0,2,0,0,0,0],[1,3,1,1,1,1],[0,0,5]],
+    "m(maj7)":[[0,null,1,0,0,null],[1,null,4,2,3,null]],
+    "6":[[0,2,null,1,2,null],[1,3,null,2,4,null]],
+    m6:[[0,2,null,0,2,null],[1,3,null,2,4,null]],
+    sus2:[[0,2,2,null,0,2],[1,2,3,null,1,4]],
+    sus4:[[0,2,2,2,0,0],[1,2,3,4,1,1],[0,0,5]],
+    dim:[[0,1,2,0,null,null],[1,2,4,1,null,null],[0,0,3]],
+    dim7:[[0,1,null,0,2,null],[1,3,null,2,4,null]],
+    m7b5:[[0,1,0,0,null,null],[1,2,1,1,null,null],[0,0,3]],
+    aug:[[0,null,2,1,1,null],[1,null,4,2,3,null]],
+    aug7:[[0,null,0,1,1,null],[1,null,2,3,4,null]],
+    add9:[[0,null,2,1,0,2],[1,null,3,2,1,4]],
+    "9":[[0,2,0,1,0,2],[1,3,1,2,1,4],[0,0,4]],
+    maj9:[[0,null,1,1,0,2],[1,null,2,3,1,4]],
+    m9:[[0,2,0,0,0,2],[1,3,1,1,1,4],[0,0,4]],
+    "5":[[0,2,2,null,null,null],[1,3,4,null,null,null]]
+  };
+  const G_A = {
+    "":[[null,0,2,2,2,0],[null,1,2,3,4,1],[0,1,5]],
+    m:[[null,0,2,2,1,0],[null,1,3,4,2,1],[0,1,5]],
+    "7":[[null,0,2,0,2,0],[null,1,3,1,4,1],[0,1,5]],
+    maj7:[[null,0,2,1,2,0],[null,1,3,2,4,1],[0,1,5]],
+    m7:[[null,0,2,0,1,0],[null,1,3,1,2,1],[0,1,5]],
+    "m(maj7)":[[null,0,2,1,1,0],[null,1,4,2,3,1],[0,1,5]],
+    "6":[[null,0,2,2,2,2],[null,1,3,3,3,3],[2,2,5]],
+    m6:[[null,0,2,null,1,2],[null,1,3,null,2,4]],
+    sus2:[[null,0,2,2,0,0],[null,1,3,4,1,1],[0,1,5]],
+    sus4:[[null,0,2,2,3,0],[null,1,2,3,4,1],[0,1,5]],
+    dim:[[null,0,1,2,1,null],[null,1,2,4,3,null]],
+    dim7:[[null,0,1,null,1,2],[null,1,2,null,3,4]],
+    m7b5:[[null,0,1,0,1,null],[null,1,3,2,4,null]],
+    aug:[[null,0,3,2,2,null],[null,1,4,2,3,null]],
+    aug7:[[null,0,null,0,2,1],[null,1,null,1,3,2]],
+    add9:[[null,0,-1,null,0,0],[null,2,1,null,3,4]],
+    "9":[[null,0,-1,0,0,0],[null,2,1,3,3,3],[0,3,5]],
+    maj9:[[null,0,-1,1,0,null],[null,2,1,4,3,null]],
+    "5":[[null,0,2,2,null,null],[null,1,3,4,null,null]]
+  };
+  const U_OPEN = {
+    "0:":[[0,0,0,3],[null,null,null,3]],
+    "0:maj7":[[0,0,0,2],[null,null,null,2]],
+    "0:7":[[0,0,0,1],[null,null,null,1]],
+    "0:6":[[0,0,0,0],[null,null,null,null]],
+    "9:m":[[2,0,0,0],[2,null,null,null]],
+    "9:m7":[[0,0,0,0],[null,null,null,null]],
+    "9:":[[2,1,0,0],[2,1,null,null]],
+    "9:7":[[0,1,0,0],[null,1,null,null]],
+    "9:maj7":[[1,1,0,0],[1,2,null,null]],
+    "9:sus4":[[2,2,0,0],[1,2,null,null]],
+    "5:":[[2,0,1,0],[2,null,1,null]],
+    "5:maj7":[[2,4,1,3],[2,4,1,3]],
+    "5:m":[[1,0,1,3],[1,null,2,4]],
+    "7:":[[0,2,3,2],[null,1,3,2]],
+    "7:7":[[0,2,1,2],[null,2,1,3]],
+    "7:m":[[0,2,3,1],[null,2,3,1]],
+    "7:6":[[0,2,0,2],[null,1,null,2]],
+    "7:maj7":[[0,2,2,2],[null,1,1,1],[2,1,3]],
+    "7:sus4":[[0,2,3,3],[null,1,2,3]],
+    "2:":[[2,2,2,0],[1,2,3,null]],
+    "2:m":[[2,2,1,0],[2,3,1,null]],
+    "2:m7":[[2,2,1,3],[2,3,1,4]],
+    "2:7":[[2,2,2,3],[1,1,1,2],[2,0,2]],
+    "2:6":[[2,2,2,2],[1,1,1,1],[2,0,3]],
+    "4:m":[[0,4,3,2],[null,3,2,1]],
+    "4:m7":[[0,2,0,2],[null,1,null,2]],
+    "4:7":[[1,2,0,2],[1,2,null,3]],
+    "10:":[[3,2,1,1],[3,2,1,1],[1,2,3]],
+    "3:":[[0,3,3,1],[null,2,3,1]],
+    "11:7":[[2,3,2,2],[1,2,1,1],[2,0,3]]
+  };
+  const U_MOV = {
+    "":[
+      [9,[2,1,0,0],[3,2,1,1],[0,2,3]],
+      [5,[2,0,1,0],[3,1,2,1],[0,1,3]],
+      [0,[0,0,0,3],[1,1,1,4],[0,0,2]]
+    ],
+    m:[[9,[2,0,0,0],[3,1,1,1],[0,1,3]],[5,[1,0,1,3],[2,1,3,4]]],
+    "7":[
+      [9,[0,1,0,0],[1,2,1,1],[0,0,3]],
+      [0,[0,0,0,1],[1,1,1,2],[0,0,2]],
+      [5,[2,3,1,0],[3,4,2,1]]
+    ],
+    maj7:[[9,[1,1,0,0],[2,3,1,1],[0,2,3]],[0,[0,0,0,2],[1,1,1,3],[0,0,2]]],
+    m7:[[9,[0,0,0,0],[1,1,1,1],[0,0,3]],[5,[1,3,1,3],[1,3,1,4],[1,0,2]]],
+    "m(maj7)":[[9,[1,0,0,0],[2,1,1,1],[0,1,3]]],
+    "6":[[0,[0,0,0,0],[1,1,1,1],[0,0,3]],[9,[2,1,2,0],[3,2,4,1]]],
+    m6:[[5,[1,2,1,3],[1,2,1,4],[1,0,2]],[9,[2,0,2,0],[3,1,4,1]]],
+    sus2:[[5,[0,0,1,3],[1,1,2,4],[0,0,1]],[0,[0,2,3,3],[1,2,3,4]]],
+    sus4:[[9,[2,2,0,0],[2,3,1,1],[0,2,3]],[5,[3,0,1,1],[4,1,2,3]]],
+    dim:[[9,[2,0,-1,0],[4,2,1,3]],[5,[1,-1,1,2],[2,1,3,4]]],
+    m7b5:[[9,[0,0,-1,0],[2,3,1,4]],[5,[1,3,1,2],[1,4,1,2],[1,0,2]]],
+    aug7:[[9,[0,1,1,0],[1,2,3,1],[0,0,3]]],
+    add9:[[5,[0,0,1,0],[1,1,2,1],[0,0,3]],[9,[2,1,0,2],[2,1,1,3]]],
+    "9":[[5,[0,3,1,0],[1,4,2,1],[0,0,3]],[0,[3,2,0,3],[3,2,1,4]]],
+    maj9:[[5,[0,4,1,0],[1,4,2,1],[0,0,3]],[0,[0,0,0,2],[1,1,1,3],[0,0,2]]],
+    m9:[[5,[0,3,1,-1],[2,4,3,1]],[9,[0,0,0,0],[1,1,1,1],[0,0,3]]],
+    "5":[[0,[0,0,3,3],[1,1,3,4],[0,0,1]],[9,[2,4,0,0],[2,4,1,1],[0,2,3]]]
+  };
+  const U_AUG = [
+    [[1,0,0,3],[1,null,null,4]],
+    [[2,1,1,0],[3,1,2,null]],
+    [[3,2,2,1],[4,2,3,1]],
+    [[0,3,3,2],[null,2,3,1]]
+  ];
+
+  function fallbackQuality(q) {
+    if (q in INTERVALS) return q;
+    const ql = q.toLowerCase();
+    if (/7sus|9sus/.test(ql) || ql === "sus") return "sus4";
+    if (ql.indexOf("sus2") >= 0) return "sus2";
+    if (ql.indexOf("sus4") >= 0) return "sus4";
+    if (ql.indexOf("m7b5") >= 0 || ql.indexOf("hdim") >= 0) return "m7b5";
+    if (ql.indexOf("dim7") >= 0) return "dim7";
+    if (ql.indexOf("dim") >= 0) return "dim";
+    if (ql.indexOf("aug7") >= 0) return "aug7";
+    if (ql.indexOf("aug") >= 0) return "aug";
+    if (ql.indexOf("add9") >= 0) return "add9";
+    if (ql.startsWith("m") && !ql.startsWith("maj")) {
+      if (ql.indexOf("maj7") >= 0) return "m(maj7)";
+      if (ql.indexOf("9") >= 0) return "m9";
+      if (/7|11|13/.test(ql)) return "m7";
+      if (ql.indexOf("6") >= 0) return "m6";
+      return "m";
+    }
+    if (ql.indexOf("maj9") >= 0) return "maj9";
+    if (/maj(7|11|13)/.test(ql)) return "maj7";
+    if (/9|11|13/.test(ql)) return "9";
+    if (ql.indexOf("7") >= 0) return "7";
+    if (ql.indexOf("6") >= 0) return "6";
+    if (ql === "5") return "5";
+    return "";
+  }
+
+  function parseChordInfo(chord) {
+    if (!chord || chord === "N") return null;
+    const parts = chord.split("/");
+    const m = parts[0].trim().match(/^([A-Ga-g])([#b]?)(.*)$/);
+    if (!m) return null;
+    const root = m[1].toUpperCase() + (m[2] || "");
+    if (!(root in NOTE_PC)) return null;
+    const q = m[3] || "";
+    const bass = parts.length > 1 && (parts[1] in NOTE_PC) ? parts[1] : null;
+    const ql = q.toLowerCase();
+    const isMin = (ql.startsWith("m") && !ql.startsWith("maj")) ||
+      ql.indexOf("dim") >= 0 || ql.indexOf("b5") >= 0;
+    let flats = false;
+    if (root.indexOf("b") >= 0 || (bass && bass.indexOf("b") >= 0)) flats = true;
+    else if (root.indexOf("#") >= 0 || (bass && bass.indexOf("#") >= 0)) flats = false;
+    else if (root === "F") flats = true;
+    else if (root === "C" && (isMin || q === "7" || q === "9")) flats = true;
+    else if ((root === "G" || root === "D") && isMin) flats = true;
+    return {
+      display: chord, root, rootPc: NOTE_PC[root], quality: q,
+      bassPc: bass ? NOTE_PC[bass] : null, flats
+    };
+  }
+
+  function baseFret(frets) {
+    const pos = frets.filter(function (f) { return f !== null && f > 0; });
+    if (!pos.length) return 1;
+    const mx = Math.max.apply(null, pos);
+    return mx <= 4 ? 1 : Math.min.apply(null, pos);
+  }
+
+  function instTmpl(tpl, rf) {
+    const abs = [];
+    for (let i = 0; i < tpl[0].length; i += 1) {
+      const o = tpl[0][i];
+      if (o === null) abs.push(null);
+      else {
+        if (rf + o < 0) return null;
+        abs.push(rf + o);
+      }
+    }
+    let br = null;
+    if (tpl[2]) {
+      const bf = rf + tpl[2][0];
+      if (bf > 0) br = [bf, tpl[2][1], tpl[2][2]];
+    }
+    const fgs = tpl[1].map(function (fg, idx) {
+      return (abs[idx] === null || abs[idx] === 0) ? null : fg;
+    });
+    return { frets: abs, fingers: fgs, barre: br };
+  }
+
+  function solveGuitar(chord) {
+    const p = parseChordInfo(chord);
+    if (!p) return null;
+    if (p.bassPc !== null && p.bassPc !== p.rootPc) {
+      const s = G_OPEN[p.rootPc + ":" + p.quality + "/" + p.bassPc];
+      if (s) {
+        return {
+          instrument: "guitar", chord: p.display, rootPc: p.rootPc,
+          frets: s[0], fingers: s[1], barre: s[2] || null, baseFret: baseFret(s[0])
+        };
+      }
+    }
+    const ob = G_OPEN[p.rootPc + ":" + p.quality];
+    if (ob) {
+      return {
+        instrument: "guitar", chord: p.display, rootPc: p.rootPc,
+        frets: ob[0], fingers: ob[1], barre: ob[2] || null, baseFret: baseFret(ob[0])
+      };
+    }
+    const q = fallbackQuality(p.quality);
+    const ef = mod12(p.rootPc - 4) || 12;
+    const af = mod12(p.rootPc - 9) || 12;
+    const cands = [];
+    if (G_E[q]) { const r = instTmpl(G_E[q], ef); if (r) cands.push([ef, r]); }
+    if (G_A[q]) { const r = instTmpl(G_A[q], af); if (r) cands.push([af, r]); }
+    if (!cands.length) return null;
+    cands.sort(function (a, b) { return a[0] - b[0]; });
+    const best = cands[0][1];
+    return {
+      instrument: "guitar", chord: p.display, rootPc: p.rootPc,
+      frets: best.frets, fingers: best.fingers, barre: best.barre,
+      baseFret: baseFret(best.frets)
+    };
+  }
+
+  function solveUkulele(chord) {
+    const p = parseChordInfo(chord);
+    if (!p) return null;
+    const ob = U_OPEN[p.rootPc + ":" + p.quality];
+    if (ob) {
+      return {
+        instrument: "ukulele", chord: p.display, rootPc: p.rootPc,
+        frets: ob[0], fingers: ob[1], barre: ob[2] || null, baseFret: baseFret(ob[0])
+      };
+    }
+    const q = fallbackQuality(p.quality);
+    if (q === "dim7") {
+      const r = ((p.rootPc - 1) % 3 + 3) % 3;
+      const fr = [r, r + 1, r, r + 1];
+      const fg = r === 0 ? [null, 1, null, 2] : [1, 3, 2, 4];
+      return {
+        instrument: "ukulele", chord: p.display, rootPc: p.rootPc,
+        frets: fr, fingers: fg, barre: null, baseFret: baseFret(fr)
+      };
+    }
+    if (q === "aug") {
+      const a = U_AUG[p.rootPc % 4];
+      return {
+        instrument: "ukulele", chord: p.display, rootPc: p.rootPc,
+        frets: a[0], fingers: a[1], barre: null, baseFret: baseFret(a[0])
+      };
+    }
+    const fams = U_MOV[q];
+    if (!fams) return null;
+    let best = null;
+    let bestRank = [99, 99];
+    fams.forEach(function (fam) {
+      const sh = mod12(p.rootPc - fam[0]);
+      const shifts = sh === 0 ? [0, 12] : [sh];
+      shifts.forEach(function (cs) {
+        const r = instTmpl([fam[1], fam[2], fam[3] || null], cs);
+        if (!r) return;
+        const pos = r.frets.filter(function (f) { return f !== null && f > 0; });
+        const mx = pos.length ? Math.max.apply(null, pos) : 0;
+        const mn = pos.length ? Math.min.apply(null, pos) : 0;
+        if (mx < bestRank[0] || (mx === bestRank[0] && mn < bestRank[1])) {
+          bestRank = [mx, mn];
+          best = r;
+        }
+      });
+    });
+    if (!best) return null;
+    return {
+      instrument: "ukulele", chord: p.display, rootPc: p.rootPc,
+      frets: best.frets, fingers: best.fingers, barre: best.barre,
+      baseFret: baseFret(best.frets)
+    };
+  }
+
+  function solvePiano(chord, prevMidi) {
+    const p = parseChordInfo(chord);
+    if (!p) return null;
+    const ivs = INTERVALS[fallbackQuality(p.quality)] || [0, 4, 7];
+    const pcs = [];
+    ivs.forEach(function (iv) {
+      const pc = mod12(p.rootPc + iv);
+      if (pcs.indexOf(pc) < 0) pcs.push(pc);
+    });
+    const cands = [];
+    const seen = {};
+    function addCand(arr) {
+      const s = Array.from(new Set(arr)).sort(function (a, b) { return a - b; });
+      const k = s.join(",");
+      if (!seen[k]) { seen[k] = true; cands.push(s); }
+    }
+    if (p.bassPc !== null && p.bassPc !== p.rootPc) {
+      let up = pcs.filter(function (pc) { return pc !== p.bassPc; });
+      if (!up.length) up = pcs;
+      const wins = [[60, 83], [48, 71]];
+      for (let w = 0; w < wins.length; w += 1) {
+        const lo = wins[w][0], hi = wins[w][1];
+        const bm = lo + p.bassPc;
+        for (let st = bm + 1; st <= hi; st += 1) {
+          if (up.indexOf(st % 12) < 0) continue;
+          const v = [bm];
+          up.forEach(function (pc) { v.push(st + mod12(pc - st)); });
+          if (Math.max.apply(null, v) <= hi) addCand(v);
+        }
+        if (cands.length) break;
+      }
+    } else {
+      for (let st = 60; st <= 83; st += 1) {
+        if (pcs.indexOf(st % 12) < 0) continue;
+        const v = pcs.map(function (pc) { return st + mod12(pc - st); });
+        if (Math.max.apply(null, v) <= 83) addCand(v);
+      }
+    }
+    if (!cands.length) return null;
+    function mean(a) { return a.reduce(function (x, y) { return x + y; }, 0) / a.length; }
+    function vlCost(cand, prev) {
+      let dc = 0, dp = 0;
+      cand.forEach(function (n) {
+        dc += Math.min.apply(null, prev.map(function (pm) { return Math.abs(n - pm); }));
+      });
+      prev.forEach(function (pm) {
+        dp += Math.min.apply(null, cand.map(function (n) { return Math.abs(pm - n); }));
+      });
+      return 0.5 * (dc / cand.length + dp / prev.length) + 0.25 * Math.abs(mean(cand) - mean(prev));
+    }
+    cands.sort(function (a, b) {
+      if (prevMidi && prevMidi.length) {
+        const ca = vlCost(a, prevMidi), cb = vlCost(b, prevMidi);
+        if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+      }
+      const da = Math.abs(mean(a) - 67), db = Math.abs(mean(b) - 67);
+      if (Math.abs(da - db) > 1e-6) return da - db;
+      const ra = a[0] % 12 === p.rootPc ? 0 : 1;
+      const rb = b[0] % 12 === p.rootPc ? 0 : 1;
+      return ra !== rb ? ra - rb : a[0] - b[0];
+    });
+    const chosen = cands[0];
+    const names = p.flats ? FLAT : SHARP;
+    const rootMidi = chosen.find(function (m) { return m % 12 === p.rootPc; }) || chosen[0];
+    return {
+      instrument: "piano", chord: p.display, rootPc: p.rootPc, midi: chosen,
+      names: chosen.map(function (m) { return names[m % 12]; }), rootMidi
+    };
+  }
+
+  function renderFretboardSvg(v) {
+    const isG = v.instrument === "guitar";
+    const nStr = isG ? 6 : 4;
+    const openM = isG ? G_OPEN_MIDI : U_OPEN_MIDI;
+    const W = isG ? 148 : 124;
+    const x0 = isG ? 28 : 32;
+    const dx = isG ? 18 : 20;
+    const y0 = 46, dy = 26;
+    const pos = v.frets.filter(function (f) { return f !== null && f > 0; });
+    const maxRel = pos.length
+      ? Math.max.apply(null, pos.map(function (f) { return f - v.baseFret + 1; })) : 4;
+    const nFr = Math.max(4, Math.min(5, maxRel));
+    const H = y0 + nFr * dy + 22;
+    const xEnd = x0 + (nStr - 1) * dx;
+    const yEnd = y0 + nFr * dy;
+    const title = escXml(v.chord);
+    const p = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H +
+        '" width="' + W + '" height="' + H + '">',
+      '<rect width="' + W + '" height="' + H + '" rx="8" fill="#FFFFFF"/>',
+      '<text x="' + (W / 2).toFixed(1) + '" y="21" text-anchor="middle" ' +
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" ' +
+        'font-size="14" font-weight="700" fill="#231F20">' + title + "</text>"
+    ];
+    for (let f = 0; f <= nFr; f += 1) {
+      const y = y0 + f * dy;
+      if (f === 0 && v.baseFret === 1) {
+        p.push('<line x1="' + (x0 - 1) + '" y1="' + y + '" x2="' + (xEnd + 1) +
+          '" y2="' + y + '" stroke="#231F20" stroke-width="4.2" stroke-linecap="square"/>');
+      } else {
+        p.push('<line x1="' + x0 + '" y1="' + y + '" x2="' + xEnd +
+          '" y2="' + y + '" stroke="#C9BEB4" stroke-width="1.3"/>');
+      }
+    }
+    if (v.baseFret > 1) {
+      p.push('<text x="' + (x0 - 6) + '" y="' + (y0 + dy * 0.65).toFixed(1) +
+        '" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" ' +
+        'font-size="10.5" font-weight="700" fill="#6E635E">' + v.baseFret + "fr</text>");
+    }
+    for (let s = 0; s < nStr; s += 1) {
+      const x = x0 + s * dx;
+      const sw = isG ? (1.6 - s * 0.12).toFixed(2) : "1.30";
+      p.push('<line x1="' + x + '" y1="' + y0 + '" x2="' + x + '" y2="' + yEnd +
+        '" stroke="#8C7F78" stroke-width="' + sw + '"/>');
+    }
+    if (v.barre) {
+      const rb = v.barre[0] - v.baseFret + 1;
+      if (rb >= 1 && rb <= nFr) {
+        const bx1 = x0 + v.barre[1] * dx - 6;
+        const bx2 = x0 + v.barre[2] * dx + 6;
+        const by = y0 + (rb - 0.5) * dy - 6.5;
+        p.push('<rect x="' + bx1 + '" y="' + by.toFixed(1) + '" width="' + (bx2 - bx1) +
+          '" height="13" rx="6.5" fill="#722F37" opacity="0.92"/>');
+      }
+    }
+    const my = y0 - 11;
+    for (let s = 0; s < nStr; s += 1) {
+      const x = x0 + s * dx;
+      const fr = v.frets[s];
+      const fg = v.fingers[s];
+      if (fr === null) {
+        p.push('<path d="M' + (x - 3.5).toFixed(1) + " " + (my - 3.5).toFixed(1) +
+          " L" + (x + 3.5).toFixed(1) + " " + (my + 3.5).toFixed(1) +
+          " M" + (x + 3.5).toFixed(1) + " " + (my - 3.5).toFixed(1) +
+          " L" + (x - 3.5).toFixed(1) + " " + (my + 3.5).toFixed(1) +
+          '" stroke="#6E635E" stroke-width="1.5" stroke-linecap="round"/>');
+      } else {
+        const isRoot = mod12(openM[s] + fr) === v.rootPc;
+        if (fr === 0) {
+          p.push('<circle cx="' + x + '" cy="' + my + '" r="4" fill="none" stroke="' +
+            (isRoot ? "#2F6E62" : "#6E635E") + '" stroke-width="1.7"/>');
+        } else {
+          const rel = fr - v.baseFret + 1;
+          if (rel >= 1 && rel <= nFr) {
+            const cy = y0 + (rel - 0.5) * dy;
+            const fill = isRoot ? "#2F6E62" : "#722F37";
+            p.push('<circle cx="' + x + '" cy="' + cy.toFixed(1) +
+              '" r="7.2" fill="' + fill + '"/>');
+            if (fg !== null) {
+              p.push('<text x="' + x + '" y="' + (cy + 3.2).toFixed(1) +
+                '" text-anchor="middle" font-family="-apple-system,sans-serif" ' +
+                'font-size="9.5" font-weight="700" fill="#FFFFFF">' + fg + "</text>");
+            }
+          }
+        }
+      }
+    }
+    p.push("</svg>");
+    return p.join("");
+  }
+
+  function renderPianoSvg(v) {
+    const W = 248, H = 118, x0 = 10, y0 = 28, ww = 16.2, wh = 78, bw = 10, bh = 48;
+    const startM = (v.midi.length && Math.min.apply(null, v.midi) < 60) ? 48 : 60;
+    const active = {};
+    v.midi.forEach(function (m, i) { active[m] = v.names[i]; });
+    const wPcs = [0, 2, 4, 5, 7, 9, 11];
+    const bOff = [[1, 0.68], [3, 1.72], [6, 3.66], [8, 4.70], [10, 5.74]];
+    const p = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H +
+        '" width="' + W + '" height="' + H + '">',
+      '<rect width="' + W + '" height="' + H + '" rx="8" fill="#FFFFFF"/>',
+      '<text x="' + (W / 2).toFixed(1) + '" y="19" text-anchor="middle" ' +
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" ' +
+        'font-size="13.5" font-weight="700" fill="#231F20">' + escXml(v.chord) + "</text>"
+    ];
+    for (let oct = 0; oct < 2; oct += 1) {
+      const base = startM + oct * 12;
+      wPcs.forEach(function (pc, wi) {
+        const m = base + pc;
+        const x = x0 + (oct * 7 + wi) * ww;
+        const isA = m in active;
+        const isR = m === v.rootMidi || (isA && m % 12 === v.rootPc);
+        const fill = isA ? (isR ? "#2F6E62" : "#722F37") : "#FFFFFF";
+        p.push('<rect x="' + x.toFixed(1) + '" y="' + y0 + '" width="' + ww +
+          '" height="' + wh + '" rx="2" fill="' + fill +
+          '" stroke="#C6BBB1" stroke-width="1"/>');
+        if (isA) {
+          p.push('<text x="' + (x + ww / 2).toFixed(1) + '" y="' + (y0 + wh - 7) +
+            '" text-anchor="middle" font-family="-apple-system,sans-serif" ' +
+            'font-size="7.5" font-weight="700" fill="#FFFFFF">' + escXml(active[m]) + "</text>");
+        } else if (pc === 0) {
+          p.push('<text x="' + (x + ww / 2).toFixed(1) + '" y="' + (y0 + wh - 6) +
+            '" text-anchor="middle" font-family="ui-monospace,monospace" ' +
+            'font-size="6.8" fill="#9A8E86">C' + (Math.floor(m / 12) - 1) + "</text>");
+        }
+      });
+    }
+    for (let oct = 0; oct < 2; oct += 1) {
+      const base = startM + oct * 12;
+      bOff.forEach(function (bo) {
+        const m = base + bo[0];
+        const x = x0 + (oct * 7 + bo[1]) * ww;
+        const isA = m in active;
+        const isR = m === v.rootMidi || (isA && m % 12 === v.rootPc);
+        const fill = isA ? (isR ? "#2F6E62" : "#722F37") : "#2B2526";
+        const stroke = isA ? "#FFFFFF" : "#1D191A";
+        p.push('<rect x="' + x.toFixed(1) + '" y="' + y0 + '" width="' + bw +
+          '" height="' + bh + '" rx="1.8" fill="' + fill +
+          '" stroke="' + stroke + '" stroke-width="0.9"/>');
+        if (isA) {
+          p.push('<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (y0 + bh - 6) +
+            '" text-anchor="middle" font-family="-apple-system,sans-serif" ' +
+            'font-size="6" font-weight="700" fill="#FFFFFF">' + escXml(active[m]) + "</text>");
+        }
+      });
+    }
+    p.push("</svg>");
+    return p.join("");
+  }
+
   let shift = Number(sheet.semitone_shift || 0);
   let capo = Number(sheet.capo || 0);
+  let instrument = "guitar";
   const topCapo = (sheet.capo_recommendations && sheet.capo_recommendations.length)
     ? sheet.capo_recommendations[0].capo : null;
 
@@ -1341,15 +2007,24 @@ _HTML_SCRIPT = r"""(function () {
   const keyPill = document.getElementById("meta-key-pill");
   const playPill = document.getElementById("meta-play-pill");
   const capoSel = document.getElementById("capo-select");
+  const instSel = document.getElementById("instrument-select");
   const copyBtn = document.getElementById("btn-copy-cpro");
   const audioEl = document.getElementById("rameau-audio");
   const nowPill = document.getElementById("now-chord-pill");
   const autoScrollChk = document.getElementById("chk-autoscroll");
+  const voicingSection = document.getElementById("voicing-section");
+  const voicingStrip = document.getElementById("voicing-strip");
+  const voicingMeta = document.getElementById("voicing-meta");
+  const popoverEl = document.getElementById("voicing-popover");
 
   const lineEls = Array.from(document.querySelectorAll(".sheet-line"));
   const badgeEls = Array.from(document.querySelectorAll(".chord-badge"));
   let activeLineEl = null;
   let activeBadgeEl = null;
+  let activeVoicingCard = null;
+  let hoveredVoicingCard = null;
+  let voicingSvgCache = {};
+  let voicingCardMap = {};
 
   function fmtSig(sig) {
     if (!sig || sig.count === 0) return "";
@@ -1378,6 +2053,110 @@ _HTML_SCRIPT = r"""(function () {
       }
       opt.textContent = label;
     });
+  }
+
+  function setActiveVoicingChord(chordName) {
+    const nextCard = chordName ? (voicingCardMap[chordName] || null) : null;
+    if (nextCard !== activeVoicingCard) {
+      if (activeVoicingCard) activeVoicingCard.classList.remove("is-active-voicing");
+      activeVoicingCard = nextCard;
+      if (activeVoicingCard) activeVoicingCard.classList.add("is-active-voicing");
+    }
+  }
+
+  function hidePopover() {
+    if (popoverEl) popoverEl.classList.remove("is-visible");
+    if (hoveredVoicingCard) {
+      hoveredVoicingCard.classList.remove("is-hovered-voicing");
+      hoveredVoicingCard = null;
+    }
+  }
+
+  function showPopoverForBadge(badge) {
+    if (!popoverEl || instrument === "none") return;
+    const chord = badge.textContent || "";
+    const svg = voicingSvgCache[chord];
+    if (!svg) return;
+
+    const card = voicingCardMap[chord] || null;
+    if (hoveredVoicingCard && hoveredVoicingCard !== card) {
+      hoveredVoicingCard.classList.remove("is-hovered-voicing");
+    }
+    hoveredVoicingCard = card;
+    if (hoveredVoicingCard) hoveredVoicingCard.classList.add("is-hovered-voicing");
+
+    popoverEl.innerHTML = svg;
+    const rect = badge.getBoundingClientRect();
+    const popW = instrument === "piano" ? 262 : (instrument === "guitar" ? 162 : 138);
+    const popH = instrument === "piano" ? 132 : 188;
+    let left = rect.left + (rect.width / 2) - (popW / 2);
+    left = Math.max(8, Math.min(window.innerWidth - popW - 8, left));
+    let top = rect.top - popH - 10;
+    if (top < 8) top = rect.bottom + 10;
+    popoverEl.style.left = Math.round(left) + "px";
+    popoverEl.style.top = Math.round(top) + "px";
+    popoverEl.classList.add("is-visible");
+  }
+
+  function renderVoicings() {
+    voicingSvgCache = {};
+    voicingCardMap = {};
+    activeVoicingCard = null;
+    hidePopover();
+    if (!voicingSection || !voicingStrip) return;
+
+    const uniqueChords = [];
+    const seen = {};
+    badgeEls.forEach(function (badge) {
+      const c = (badge.textContent || "").trim();
+      if (c && c !== "N" && !seen[c]) {
+        seen[c] = true;
+        uniqueChords.push(c);
+      }
+    });
+
+    if (instrument === "none" || !uniqueChords.length) {
+      voicingSection.style.display = "none";
+      voicingStrip.innerHTML = "";
+      return;
+    }
+
+    voicingSection.style.display = "";
+    voicingStrip.classList.toggle("is-piano", instrument === "piano");
+    const instLabel = instrument.charAt(0).toUpperCase() + instrument.slice(1);
+    if (voicingMeta) {
+      voicingMeta.textContent = instLabel + " \u00b7 " + uniqueChords.length +
+        (uniqueChords.length === 1 ? " chord" : " chords");
+    }
+
+    voicingStrip.innerHTML = "";
+    let prevMidi = null;
+    uniqueChords.forEach(function (chord) {
+      let svg = "";
+      if (instrument === "guitar") {
+        const gv = solveGuitar(chord);
+        if (gv) svg = renderFretboardSvg(gv);
+      } else if (instrument === "ukulele") {
+        const uv = solveUkulele(chord);
+        if (uv) svg = renderFretboardSvg(uv);
+      } else if (instrument === "piano") {
+        const pv = solvePiano(chord, prevMidi);
+        if (pv) {
+          prevMidi = pv.midi;
+          svg = renderPianoSvg(pv);
+        }
+      }
+      if (!svg) return;
+      voicingSvgCache[chord] = svg;
+      const card = document.createElement("div");
+      card.className = "voicing-card";
+      card.setAttribute("data-chord", chord);
+      card.innerHTML = svg;
+      voicingStrip.appendChild(card);
+      voicingCardMap[chord] = card;
+    });
+
+    if (activeBadgeEl) setActiveVoicingChord(activeBadgeEl.textContent || "");
   }
 
   function syncPlayback(allowScroll) {
@@ -1430,9 +2209,11 @@ _HTML_SCRIPT = r"""(function () {
       if (activeBadgeEl) activeBadgeEl.classList.add("is-active-chord");
     }
 
+    const activeName = activeBadgeEl ? (activeBadgeEl.textContent || "") : "";
     if (nowPill) {
-      nowPill.textContent = activeBadgeEl ? ("Now: " + activeBadgeEl.textContent) : "Now: --";
+      nowPill.textContent = activeName ? ("Now: " + activeName) : "Now: --";
     }
+    setActiveVoicingChord(activeName);
   }
 
   function renderAll() {
@@ -1467,6 +2248,7 @@ _HTML_SCRIPT = r"""(function () {
       badge.textContent = transposeChord(orig, effShift, useFlats);
     });
 
+    renderVoicings();
     if (audioEl) syncPlayback(false);
   }
 
@@ -1524,6 +2306,12 @@ _HTML_SCRIPT = r"""(function () {
     syncPlayback(false);
   }
 
+  badgeEls.forEach(function (badge) {
+    badge.addEventListener("mouseenter", function () { showPopoverForBadge(badge); });
+    badge.addEventListener("mouseleave", hidePopover);
+  });
+  window.addEventListener("scroll", hidePopover, { passive: true });
+
   if (audioEl) {
     audioEl.addEventListener("timeupdate", function () { syncPlayback(true); });
     audioEl.addEventListener("seeked", function () { syncPlayback(false); });
@@ -1570,6 +2358,13 @@ _HTML_SCRIPT = r"""(function () {
     capoSel.addEventListener("change", function () {
       capo = Number(capoSel.value || 0);
       renderAll();
+    });
+  }
+  if (instSel) {
+    instrument = instSel.value || "guitar";
+    instSel.addEventListener("change", function () {
+      instrument = instSel.value || "guitar";
+      renderVoicings();
     });
   }
   if (copyBtn) {
@@ -1715,6 +2510,15 @@ def render_html_sheet(
         '      <label class="tool-label" for="capo-select">Capo</label>\n'
         f'      <select class="capo-select" id="capo-select">{"".join(capo_options)}</select>\n'
         "    </div>\n"
+        '    <div class="tool-group">\n'
+        '      <label class="tool-label" for="instrument-select">Instrument</label>\n'
+        '      <select class="capo-select" id="instrument-select">\n'
+        '        <option value="guitar" selected>Guitar</option>\n'
+        '        <option value="ukulele">Ukulele</option>\n'
+        '        <option value="piano">Piano</option>\n'
+        '        <option value="none">Hide</option>\n'
+        "      </select>\n"
+        "    </div>\n"
         '    <div class="toolbar-spacer"></div>\n'
         '    <div class="tool-group">\n'
         '      <button type="button" class="btn" id="btn-copy-cpro">Copy ChordPro</button>\n'
@@ -1723,10 +2527,19 @@ def render_html_sheet(
         "    </div>\n"
         f"{audio_bar_html}"
         "  </section>\n"
+        '  <section class="voicing-section" id="voicing-section" '
+        'aria-label="Chords in this song">\n'
+        '    <div class="voicing-header">\n'
+        '      <span class="voicing-title">Chords in This Song</span>\n'
+        '      <span class="voicing-meta" id="voicing-meta"></span>\n'
+        "    </div>\n"
+        '    <div class="voicing-strip" id="voicing-strip"></div>\n'
+        "  </section>\n"
         f"  {credits_html}\n"
         '  <article class="sheet-body">\n'
         f"{rows_html}\n"
         "  </article>\n"
+        '  <div class="voicing-popover" id="voicing-popover" aria-hidden="true"></div>\n'
         "</main>\n"
         f'<script type="application/json" id="rameau-sheet-data">{embedded_json}</script>\n'
         f"<script>\n{_HTML_SCRIPT}</script>\n"

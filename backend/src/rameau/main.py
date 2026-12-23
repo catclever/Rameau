@@ -26,6 +26,7 @@ from rameau.schemas import (
     CapoRecommendationResponse,
     ChordProCreateRequest,
     ChordSegmentResponse,
+    ChordVoicingResponse,
     HealthResponse,
     InlineChordResponse,
     JobCreateResponse,
@@ -45,6 +46,7 @@ from rameau.schemas import (
     SongResponse,
     TrackCandidateResponse,
     TrackSearchResponse,
+    VoicingInstrument,
 )
 from rameau.services.audio_io import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_BYTES
 from rameau.services.chord_sheet import (
@@ -54,6 +56,7 @@ from rameau.services.chord_sheet import (
     render_html_sheet,
     render_text_sheet,
 )
+from rameau.services.chord_voicings import get_chord_voicings
 from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
 from rameau.services.music_search import (
     MusicSourceError,
@@ -271,6 +274,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db_ok=db_ok,
             queued_jobs=queued_jobs,
         )
+
+    @api.get("/chords/voicing", response_model=ChordVoicingResponse, tags=["chords"])
+    def get_chord_voicing(
+        chord: str = Query(..., min_length=1),
+        instrument: VoicingInstrument = Query(default="all"),
+        include_svg: bool = Query(default=True),
+    ) -> ChordVoicingResponse:
+        try:
+            payload = get_chord_voicings(
+                chord,
+                instrument=instrument,
+                include_svg=include_svg,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        return ChordVoicingResponse(**payload)
 
     @api.get("/songs", response_model=list[SongResponse], tags=["songs"])
     def get_songs(

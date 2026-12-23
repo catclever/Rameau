@@ -11,6 +11,7 @@ JobStatus = Literal["queued", "running", "completed", "failed"]
 SearchSource = Literal["qq", "netease", "youtube", "all"]
 LxSource = Literal["tx", "wy", "kw", "kg", "mg"]
 SheetFormat = Literal["json", "chordpro", "text", "html"]
+VoicingInstrument = Literal["guitar", "ukulele", "piano", "all"]
 
 
 class HealthResponse(BaseModel):
@@ -209,6 +210,40 @@ class AlignedChordSheetResponse(BaseModel):
     credits: list[str] = Field(default_factory=list)
     lines: list[SheetLineResponse] = Field(default_factory=list)
     has_lyrics: bool = False
+
+
+class FretboardVoicingResponse(BaseModel):
+    """Guitar or ukulele fretboard voicing diagram payload."""
+
+    instrument: Literal["guitar", "ukulele"]
+    chord: str
+    tuning: list[str]
+    frets: list[int | None]
+    fingers: list[int | None]
+    base_fret: int
+    barre: tuple[int, int, int] | None = None
+    notes: list[str]
+    svg: str | None = None
+
+
+class PianoVoicingResponse(BaseModel):
+    """Piano keyboard voicing payload with MIDI notes and optional SVG."""
+
+    instrument: Literal["piano"]
+    chord: str
+    midi_notes: list[int]
+    note_names: list[str]
+    root_midi: int
+    svg: str | None = None
+
+
+class ChordVoicingResponse(BaseModel):
+    """Response payload for GET /api/v1/chords/voicing."""
+
+    chord: str
+    guitar: FretboardVoicingResponse | None = None
+    ukulele: FretboardVoicingResponse | None = None
+    piano: PianoVoicingResponse | None = None
 
 
 class TrackCandidateResponse(BaseModel):

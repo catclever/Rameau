@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -311,7 +313,7 @@ def test_render_chordpro_and_text_sheet_with_cjk_alignment() -> None:
     assert chord_row == "F     Dm"
 
 
-def test_render_html_sheet_theme_controls_and_xss_escaping() -> None:
+def test_render_html_sheet_theme_controls_and_xss_escaping(tmp_path: Path) -> None:
     malicious_title = 'Test <script>alert("xss")</script> Song'
     malicious_lrc = '[00:00.00]Hello </script><img src=x onerror=alert(1)> world\n'
     sheet = align_chords_and_lyrics(
@@ -328,11 +330,19 @@ def test_render_html_sheet_theme_controls_and_xss_escaping() -> None:
     html_doc = render_html_sheet(sheet)
     assert "<!DOCTYPE html>" in html_doc
     assert "#722F37" in html_doc
+    assert "#2F6E62" in html_doc
     assert "#FAF7F2" in html_doc
     assert "@media print" in html_doc
     assert 'id="btn-shift-down"' in html_doc
     assert 'id="btn-shift-up"' in html_doc
     assert 'id="capo-select"' in html_doc
+    assert 'id="instrument-select"' in html_doc
+    assert 'id="voicing-strip"' in html_doc
+    assert 'id="voicing-popover"' in html_doc
+    assert "Chords in This Song" in html_doc
+    assert "renderFretboardSvg" in html_doc
+    assert "renderPianoSvg" in html_doc
+    assert "is-active-voicing" in html_doc
     assert 'id="btn-copy-cpro"' in html_doc
     assert 'id="btn-print"' in html_doc
     assert '<audio id="rameau-audio"' not in html_doc
@@ -357,6 +367,21 @@ def test_render_html_sheet_theme_controls_and_xss_escaping() -> None:
     parsed = json.loads(raw_json_chunk)
     assert parsed["title"] == malicious_title
     assert parsed["original_key"] == "Eb Major"
+
+    # Inline interactive JS must pass Node syntax checking when node is available.
+    js_match = re.search(r"<script>\n(.*?)</script>", html_doc, re.DOTALL)
+    assert js_match is not None
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        js_file = tmp_path / "sheet_inline.js"
+        js_file.write_text(js_match.group(1), encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
 
 
 def test_render_html_sheet_with_audio_sync_and_unsafe_scheme_filtering() -> None:
