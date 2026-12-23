@@ -1,0 +1,64 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
+*.swo
+
+# Local agent metadata (never commit)
+.gemini/
+.agent/
+.codex/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Python / uv
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Logs & Temp
+*.log
+tmp/
+temp/
+mutagen.yml.lock
+
+# Runtime data & audio artifacts
+data/*
+!data/.gitkeep
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+*.npy
+*.mid
+*.midi
+*.musicxml
+*.mxl
+*.cho
+*.zip
+
+# Model caches
+models/
+weights/
+.cache/
+
+# Future frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/

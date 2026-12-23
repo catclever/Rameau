@@ -1,0 +1,40 @@
+sync:
+  defaults:
+    mode: "two-way-resolved"
+    ignore:
+      vcs: true
+      paths:
+        - ".DS_Store"
+        - ".idea/"
+        - ".vscode/"
+        - ".agent/"
+        - ".gemini/"
+        - ".codex/"
+        - "*.log"
+        - "tmp/"
+        - "temp/"
+        # Python / uv
+        - ".venv/"
+        - "venv/"
+        - "env/"
+        - "__pycache__/"
+        - "*.pyc"
+        - ".pytest_cache/"
+        - ".mypy_cache/"
+        - ".ruff_cache/"
+        - "*.egg-info/"
+        - "dist/"
+        # Runtime data & weights (stay on PVE)
+        - "data/*"
+        - "models/"
+        - "weights/"
+        # Future frontend
+        - "frontend/node_modules/"
+        - "frontend/dist/"
+        - "frontend/build/"
+    symlink:
+      mode: "posix-raw"
+
+  rameau:
+    alpha: "."
+    beta: "Antigravity:/root/Projects/Rameau"

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rameau"
+version = "0.1.0"
+description = "Self-hosted automated audio reverse-engineering, key alignment, and practice backend."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+]
+
+# Future optional dependency groups for heavy ML/DSP engines (kept out of default install
+# so core API and SQLite job-queue tests run in milliseconds without GPU weights):
+# [project.optional-dependencies]
+# openvino = ["openvino>=2024.4", "onnxruntime-openvino>=1.20"]
+# audio = ["yt-dlp", "chord-extractor", "basic-pitch", "crepe", "librosa", "numpy", "soundfile"]
+# export = ["music21", "pyrubberband"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "httpx>=0.27",
+    "ruff>=0.7",
+]
+
+[project.scripts]
+rameau-worker = "rameau.worker:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rameau"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Query", "fastapi.Depends"]
