@@ -26,16 +26,27 @@ class Settings(BaseSettings):
     worker_poll_interval: float = Field(default=1.0, gt=0.0)
     job_lease_seconds: int = Field(default=300, gt=0)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    lx_music_api_url: str = "http://172.16.51.7:9510"
+    qq_music_api_url: str = "http://172.16.51.7:9502"
+    netease_api_url: str = "http://172.16.51.7:9501"
+    lx_default_quality: str = "320k"
+    music_http_timeout: float = Field(default=15.0, gt=0.0)
 
     @property
     def songs_dir(self) -> Path:
         """Directory storing per-song stems, analysis artifacts, and exports."""
         return self.data_dir / "songs"
 
+    @property
+    def downloads_dir(self) -> Path:
+        """Directory storing standalone downloaded tracks and optional lyrics."""
+        return self.data_dir / "downloads"
+
     def ensure_dirs(self) -> None:
-        """Ensure runtime data, song asset, and database parent directories exist."""
+        """Ensure runtime data, song asset, downloads, and database parent directories exist."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.songs_dir.mkdir(parents=True, exist_ok=True)
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
 

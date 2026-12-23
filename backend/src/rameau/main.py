@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, UploadFile, status
@@ -24,12 +25,28 @@ from rameau.schemas import (
     JobResponse,
     JobStatus,
     KeySignatureResponse,
+    LxSource,
+    MusicDownloadRequest,
+    MusicDownloadResponse,
+    MusicLyricResponse,
+    ResolvedTrackUrlResponse,
+    SearchSource,
     SongChordsResponse,
     SongDetailResponse,
     SongResponse,
+    TrackCandidateResponse,
+    TrackSearchResponse,
 )
 from rameau.services.audio_io import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_BYTES
 from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
+from rameau.services.music_search import (
+    MusicSourceError,
+    download_lx_track,
+    extract_lyric_texts,
+    fetch_lx_lyric,
+    resolve_lx_track_url,
+    search_tracks,
+)
 from rameau.services.music_theory import (
     get_key_signature,
     key_prefers_flats,
@@ -331,6 +348,135 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise
 
         return JobCreateResponse(song=SongResponse(**song), job=JobResponse(**job))
+
+    @api.get("/search/songs", response_model=TrackSearchResponse, tags=["music"])
+    def search_songs(
+        q: str = Query(..., min_length=1),
+        source: SearchSource = Query(default="qq"),
+        limit: int = Query(default=5, ge=1, le=20),
+    ) -> TrackSearchResponse:
+        cleaned_query = q.strip()
+        if not cleaned_query:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Query parameter 'q' must not be blank.",
+            )
+        try:
+            candidates = search_tracks(
+                cleaned_query,
+                settings=cfg,
+                source=source,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except MusicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        items = [TrackCandidateResponse(**asdict(candidate)) for candidate in candidates]
+        return TrackSearchResponse(
+            query=cleaned_query,
+            source=source,
+            count=len(items),
+            items=items,
+        )
+
+    @api.get("/music/resolve", response_model=ResolvedTrackUrlResponse, tags=["music"])
+    def resolve_music_url(
+        source: LxSource = Query(...),
+        song_id: str = Query(..., min_length=1),
+        quality: str | None = Query(default=None),
+    ) -> ResolvedTrackUrlResponse:
+        try:
+            resolved = resolve_lx_track_url(
+                source,
+                song_id,
+                settings=cfg,
+                quality=quality,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except MusicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return ResolvedTrackUrlResponse(**asdict(resolved))
+
+    @api.post(
+        "/music/download",
+        response_model=MusicDownloadResponse,
+        status_code=status.HTTP_200_OK,
+        tags=["music"],
+    )
+    def download_music(payload: MusicDownloadRequest) -> MusicDownloadResponse:
+        try:
+            downloaded = download_lx_track(
+                payload.source,
+                payload.song_id,
+                settings=cfg,
+                quality=payload.quality,
+                filename_hint=payload.filename_hint,
+                fetch_lyric=payload.fetch_lyric,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except MusicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        return MusicDownloadResponse(
+            source=downloaded.source,
+            song_id=downloaded.song_id,
+            quality=downloaded.quality,
+            actual_quality=downloaded.actual_quality,
+            file_path=str(downloaded.file_path),
+            rel_path=downloaded.rel_path,
+            size_bytes=downloaded.size_bytes,
+            lyric_path=str(downloaded.lyric_path) if downloaded.lyric_path is not None else None,
+            lyric_rel_path=downloaded.lyric_rel_path,
+        )
+
+    @api.get("/music/lyric", response_model=MusicLyricResponse, tags=["music"])
+    def get_music_lyric(
+        source: LxSource = Query(...),
+        song_id: str = Query(..., min_length=1),
+    ) -> MusicLyricResponse:
+        try:
+            raw = fetch_lx_lyric(source, song_id, settings=cfg)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except MusicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        lyric, tlyric = extract_lyric_texts(raw)
+        return MusicLyricResponse(
+            source=source,
+            song_id=song_id.strip(),
+            lyric=lyric,
+            tlyric=tlyric,
+            raw=raw,
+        )
 
     @api.get("/jobs", response_model=list[JobResponse], tags=["jobs"])
     def get_jobs(

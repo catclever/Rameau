@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 SongSourceType = Literal["audio", "chordpro"]
 JobStatus = Literal["queued", "running", "completed", "failed"]
+SearchSource = Literal["qq", "netease", "youtube", "all"]
+LxSource = Literal["tx", "wy", "kw", "kg", "mg"]
 
 
 class HealthResponse(BaseModel):
@@ -134,3 +136,70 @@ class SongChordsResponse(BaseModel):
     duration_sec: float | None = None
     engine: str | None = None
     chords: list[ChordSegmentResponse] = Field(default_factory=list)
+
+
+class TrackCandidateResponse(BaseModel):
+    """Normalized track candidate returned by a music search provider."""
+
+    source: Literal["qq", "netease", "youtube"]
+    lx_source: Literal["tx", "wy"] | None = None
+    track_id: str
+    title: str
+    artist: str | None = None
+    album: str | None = None
+    duration_sec: float | None = None
+    url: str | None = None
+
+
+class TrackSearchResponse(BaseModel):
+    """Response payload for GET /api/v1/search/songs."""
+
+    query: str
+    source: SearchSource
+    count: int
+    items: list[TrackCandidateResponse] = Field(default_factory=list)
+
+
+class ResolvedTrackUrlResponse(BaseModel):
+    """Response payload for GET /api/v1/music/resolve."""
+
+    source: str
+    song_id: str
+    quality: str
+    url: str
+    actual_quality: str | None = None
+    expire_at: str | None = None
+
+
+class MusicDownloadRequest(BaseModel):
+    """Request payload for POST /api/v1/music/download."""
+
+    source: LxSource
+    song_id: str = Field(..., min_length=1)
+    quality: str | None = None
+    filename_hint: str | None = None
+    fetch_lyric: bool = False
+
+
+class MusicDownloadResponse(BaseModel):
+    """Response payload for POST /api/v1/music/download."""
+
+    source: str
+    song_id: str
+    quality: str
+    actual_quality: str | None = None
+    file_path: str
+    rel_path: str
+    size_bytes: int
+    lyric_path: str | None = None
+    lyric_rel_path: str | None = None
+
+
+class MusicLyricResponse(BaseModel):
+    """Response payload for GET /api/v1/music/lyric."""
+
+    source: str
+    song_id: str
+    lyric: str | None = None
+    tlyric: str | None = None
+    raw: dict[str, Any] = Field(default_factory=dict)
