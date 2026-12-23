@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import sqlite3
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,10 +20,14 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from rameau import __version__
 from rameau.config import Settings, get_settings
 from rameau.db import connect, init_db
+from rameau.engines import EngineNotInstalledError
+from rameau.engines.crepe_pitch import CrepePitchTracker
+from rameau.engines.key_align import KeyAligner, VocalAlignmentResult
 from rameau.schemas import (
     AlignedChordSheetResponse,
     AlignSheetRequest,
     AudioJobCreateRequest,
+    CandidateKeyResponse,
     CapoRecommendationResponse,
     ChordProCreateRequest,
     ChordSegmentResponse,
@@ -34,9 +39,11 @@ from rameau.schemas import (
     JobStatus,
     KeySignatureResponse,
     LxSource,
+    MatchedSegmentResponse,
     MusicDownloadRequest,
     MusicDownloadResponse,
     MusicLyricResponse,
+    PitchBackend,
     ResolvedTrackUrlResponse,
     SearchSource,
     SheetFormat,
@@ -46,9 +53,15 @@ from rameau.schemas import (
     SongResponse,
     TrackCandidateResponse,
     TrackSearchResponse,
+    VocalAlignmentResponse,
+    VocalRangeResponse,
     VoicingInstrument,
 )
-from rameau.services.audio_io import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_BYTES
+from rameau.services.audio_io import (
+    ALLOWED_AUDIO_EXTENSIONS,
+    MAX_UPLOAD_BYTES,
+    AudioProcessingError,
+)
 from rameau.services.chord_sheet import (
     AlignedChordSheet,
     align_chords_and_lyrics,
@@ -82,6 +95,7 @@ from rameau.services.songs import (
 )
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_MAX_VOCAL_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
 
 _AUDIO_MIME_FALLBACKS: dict[str, str] = {
     ".mp3": "audio/mpeg",
@@ -102,6 +116,117 @@ def _cleanup_uploaded_file(saved_path: Path, song_dir: Path) -> None:
         song_dir.rmdir()
     except OSError:
         pass
+
+
+async def _save_temp_audio_upload(
+    upload: UploadFile,
+    target_dir: Path,
+    stem: str,
+    *,
+    max_bytes: int = _MAX_VOCAL_UPLOAD_BYTES,
+) -> Path:
+    """Validate and stream an uploaded audio file into a temporary directory."""
+    filename = (upload.filename or "").strip()
+    ext = Path(filename).suffix.lower()
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        await upload.close()
+        allowed = ", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Unsupported audio file extension '{ext or '(none)'}'. "
+                f"Allowed extensions: {allowed}."
+            ),
+        )
+
+    saved_path = target_dir / f"{stem}{ext}"
+    total_bytes = 0
+    try:
+        with saved_path.open("wb") as out_file:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=(
+                            f"Uploaded file exceeds maximum allowed size of {max_bytes} bytes."
+                        ),
+                    )
+                out_file.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded audio file must not be empty.",
+            )
+    finally:
+        await upload.close()
+
+    return saved_path
+
+
+def _build_pitch_tracker(cfg: Settings) -> CrepePitchTracker:
+    """Construct a lazy CREPE/pyin pitch tracker from runtime settings."""
+    return CrepePitchTracker(
+        model_path=cfg.resolved_crepe_model_path,
+        device=cfg.openvino_device,
+        intra_op_threads=cfg.onnx_intra_threads,
+    )
+
+
+def _vocal_alignment_to_response(result: VocalAlignmentResult) -> VocalAlignmentResponse:
+    """Convert a VocalAlignmentResult dataclass into its Pydantic response schema."""
+    key_signature: KeySignatureResponse | None = None
+    if result.target_key:
+        try:
+            sig = get_key_signature(result.target_key)
+            key_signature = KeySignatureResponse(
+                count=sig.count,
+                type=sig.type,
+                accidentals=list(sig.accidentals),
+            )
+        except ValueError:
+            key_signature = None
+
+    return VocalAlignmentResponse(
+        mode=result.mode,
+        semitone_shift=result.semitone_shift,
+        raw_semitone_diff=result.raw_semitone_diff,
+        octave_offset=result.octave_offset,
+        original_key=result.original_key,
+        target_key=result.target_key,
+        key_signature=key_signature,
+        confidence=result.confidence,
+        vocal_range=VocalRangeResponse(
+            min_midi=result.vocal_range.min_midi,
+            max_midi=result.vocal_range.max_midi,
+            median_midi=result.vocal_range.median_midi,
+            min_note=result.vocal_range.min_note,
+            max_note=result.vocal_range.max_note,
+            median_note=result.vocal_range.median_note,
+            voiced_duration_sec=result.vocal_range.voiced_duration_sec,
+        ),
+        matched_segment=(
+            MatchedSegmentResponse(
+                start_sec=result.matched_segment.start_sec,
+                end_sec=result.matched_segment.end_sec,
+                distance=result.matched_segment.distance,
+            )
+            if result.matched_segment is not None
+            else None
+        ),
+        candidate_keys=[
+            CandidateKeyResponse(
+                key=cand.key,
+                confidence=cand.confidence,
+                suggested_shift=cand.suggested_shift,
+            )
+            for cand in result.candidate_keys
+        ],
+        pitch_engine=result.pitch_engine,
+    )
 
 
 def _resolve_song_audio_path(cfg: Settings, song: dict[str, Any]) -> Path | None:
@@ -293,6 +418,122 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=str(exc),
             ) from exc
         return ChordVoicingResponse(**payload)
+
+    @api.post("/align/vocal", response_model=VocalAlignmentResponse, tags=["alignment"])
+    async def align_vocal_standalone(
+        vocal_file: UploadFile = File(...),
+        reference_file: UploadFile | None = File(default=None),
+        original_key: str | None = Form(default=None),
+        pitch_backend: PitchBackend = Form(default="auto"),
+    ) -> VocalAlignmentResponse:
+        try:
+            with tempfile.TemporaryDirectory(prefix="rameau_vocal_align_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                vocal_path = await _save_temp_audio_upload(vocal_file, tmp_root, "user_vocal")
+                ref_path: Path | None = None
+                if reference_file is not None:
+                    ref_path = await _save_temp_audio_upload(
+                        reference_file,
+                        tmp_root,
+                        "reference_audio",
+                    )
+
+                tracker = _build_pitch_tracker(cfg)
+                aligner = KeyAligner()
+                try:
+                    result = aligner.align_vocal_audio(
+                        vocal_path,
+                        tracker=tracker,
+                        orig_audio_path=ref_path,
+                        original_key=original_key,
+                        backend=pitch_backend,
+                    )
+                except (ValueError, AudioProcessingError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=str(exc),
+                    ) from exc
+                except EngineNotInstalledError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=str(exc),
+                    ) from exc
+                return _vocal_alignment_to_response(result)
+        finally:
+            await vocal_file.close()
+            if reference_file is not None:
+                await reference_file.close()
+
+    @api.post(
+        "/songs/{song_id}/align-vocal",
+        response_model=VocalAlignmentResponse,
+        tags=["alignment"],
+    )
+    async def align_song_vocal(
+        song_id: str,
+        vocal_file: UploadFile = File(...),
+        original_key: str | None = Form(default=None),
+        use_song_audio: bool = Form(default=True),
+        pitch_backend: PitchBackend = Form(default="auto"),
+    ) -> VocalAlignmentResponse:
+        try:
+            song = get_song_detail(cfg.db_path, song_id)
+            if song is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Song '{song_id}' not found.",
+                )
+
+            cleaned_req_key = (
+                original_key.strip() if original_key and original_key.strip() else None
+            )
+            song_key_raw = song.get("original_key")
+            song_key = str(song_key_raw).strip() if song_key_raw else None
+            effective_key = cleaned_req_key or song_key
+
+            orig_pitch_npy: Path | None = None
+            pitch_asset = get_asset(cfg.db_path, song_id, "vocal_pitch_npy")
+            if pitch_asset is not None:
+                candidate_npy = Path(pitch_asset["rel_path"])
+                if not candidate_npy.is_absolute():
+                    candidate_npy = cfg.data_dir / candidate_npy
+                if candidate_npy.is_file():
+                    orig_pitch_npy = candidate_npy
+
+            orig_audio_path: Path | None = None
+            if orig_pitch_npy is None and use_song_audio:
+                orig_audio_path = _resolve_song_audio_path(cfg, song)
+
+            with tempfile.TemporaryDirectory(prefix="rameau_song_align_") as tmp_dir:
+                vocal_path = await _save_temp_audio_upload(
+                    vocal_file,
+                    Path(tmp_dir),
+                    "user_vocal",
+                )
+                tracker = _build_pitch_tracker(cfg)
+                aligner = KeyAligner()
+                try:
+                    result = aligner.align_vocal_audio(
+                        vocal_path,
+                        tracker=tracker,
+                        orig_pitch_npy=orig_pitch_npy,
+                        orig_audio_path=orig_audio_path,
+                        original_key=effective_key,
+                        backend=pitch_backend,
+                    )
+                except (ValueError, AudioProcessingError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=str(exc),
+                    ) from exc
+                except EngineNotInstalledError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=str(exc),
+                    ) from exc
+                return _vocal_alignment_to_response(result)
+        finally:
+            await vocal_file.close()
 
     @api.get("/songs", response_model=list[SongResponse], tags=["songs"])
     def get_songs(

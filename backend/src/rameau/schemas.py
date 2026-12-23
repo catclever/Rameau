@@ -12,6 +12,8 @@ SearchSource = Literal["qq", "netease", "youtube", "all"]
 LxSource = Literal["tx", "wy", "kw", "kg", "mg"]
 SheetFormat = Literal["json", "chordpro", "text", "html"]
 VoicingInstrument = Literal["guitar", "ukulele", "piano", "all"]
+PitchBackend = Literal["auto", "crepe_onnx", "pyin"]
+VocalAlignmentMode = Literal["dtw", "chroma_fallback"]
 
 
 class HealthResponse(BaseModel):
@@ -114,6 +116,51 @@ class KeySignatureResponse(BaseModel):
     count: int
     type: Literal["sharp", "flat", "none"]
     accidentals: list[str]
+
+
+class VocalRangeResponse(BaseModel):
+    """Outlier-resistant vocal pitch range summary across voiced frames."""
+
+    min_midi: float
+    max_midi: float
+    median_midi: float
+    min_note: str
+    max_note: str
+    median_note: str
+    voiced_duration_sec: float
+
+
+class CandidateKeyResponse(BaseModel):
+    """Candidate target key suggestion with confidence and optional shift."""
+
+    key: str
+    confidence: float
+    suggested_shift: int | None = None
+
+
+class MatchedSegmentResponse(BaseModel):
+    """Matched subsequence span in the reference vocal contour."""
+
+    start_sec: float
+    end_sec: float
+    distance: float
+
+
+class VocalAlignmentResponse(BaseModel):
+    """Response payload for sing-a-phrase vocal key alignment endpoints."""
+
+    mode: VocalAlignmentMode
+    semitone_shift: int | None = None
+    raw_semitone_diff: float | None = None
+    octave_offset: int = 0
+    original_key: str | None = None
+    target_key: str | None = None
+    key_signature: KeySignatureResponse | None = None
+    confidence: float
+    vocal_range: VocalRangeResponse
+    matched_segment: MatchedSegmentResponse | None = None
+    candidate_keys: list[CandidateKeyResponse] = Field(default_factory=list)
+    pitch_engine: str | None = None
 
 
 class ChordSegmentResponse(BaseModel):

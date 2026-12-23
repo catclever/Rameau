@@ -22,7 +22,10 @@ class Settings(BaseSettings):
     port: int = 8000
     data_dir: Path = Path("../data")
     db_path: Path = Path("../data/rameau.db")
+    models_dir: Path = Path("../models")
+    crepe_model_path: Path | None = None
     openvino_device: str = "GPU"
+    onnx_intra_threads: int = Field(default=4, gt=0)
     worker_poll_interval: float = Field(default=1.0, gt=0.0)
     job_lease_seconds: int = Field(default=300, gt=0)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
@@ -41,6 +44,15 @@ class Settings(BaseSettings):
     def downloads_dir(self) -> Path:
         """Directory storing standalone downloaded tracks and optional lyrics."""
         return self.data_dir / "downloads"
+
+    @property
+    def resolved_crepe_model_path(self) -> Path:
+        """Resolved CREPE ONNX model path, defaulting to `<models_dir>/crepe-tiny.onnx`."""
+        return (
+            self.crepe_model_path
+            if self.crepe_model_path is not None
+            else (self.models_dir / "crepe-tiny.onnx")
+        )
 
     def ensure_dirs(self) -> None:
         """Ensure runtime data, song asset, downloads, and database parent directories exist."""

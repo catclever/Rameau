@@ -375,6 +375,24 @@ def transpose_key(key: str, semitones: int) -> str:
     return format_key_name((pitch_class + semitones) % 12, mode)
 
 
+def fold_semitone_shift(raw_semitones: float) -> tuple[int, int]:
+    """Fold a raw semitone difference into `(shift_in_-6_to_+6, octave_offset)`.
+
+    Tritones (`rounded % 12 == 6`) preserve the sign of `raw_semitones` (`+6` when
+    non-negative, `-6` when negative) so key shifts stay intuitive.
+    """
+    if not math.isfinite(raw_semitones):
+        raise ValueError(f"Semitone shift must be finite, got {raw_semitones!r}")
+
+    rounded = round(raw_semitones)
+    if rounded % 12 == 6:
+        folded = 6 if raw_semitones >= 0.0 else -6
+    else:
+        folded = ((rounded + 6) % 12) - 6
+    octave_offset = (rounded - folded) // 12
+    return folded, octave_offset
+
+
 def get_key_signature(key: str) -> KeySignature:
     """Return the key signature (accidental count, sharp/flat/none, ordered accidentals)."""
     tonic, pitch_class, mode = _parse_key_components(key)
@@ -715,31 +733,40 @@ def build_chord_pitch_profile(
     return profile
 
 
-def estimate_key_from_profile(profile: Sequence[float]) -> tuple[str, float]:
-    """Run Krumhansl-Schmuckler correlation across all 24 keys on a 12-bin pitch profile."""
+def rank_keys_from_profile(
+    profile: Sequence[float],
+    *,
+    top_k: int = 3,
+) -> list[tuple[str, float]]:
+    """Rank musical keys across all 24 major/minor KS profiles, returning Top-K `(key, score)`."""
     if len(profile) != 12:
         raise ValueError(f"Pitch-class profile must have length 12, got {len(profile)}.")
+    if top_k <= 0:
+        raise ValueError(f"top_k must be positive, got {top_k!r}.")
     if sum(profile) <= 0.0:
-        return "C Major", 0.0
+        return []
 
     vec = [float(v) for v in profile]
-    best_key = "C Major"
-    best_corr = -2.0
+    scored: list[tuple[str, float]] = []
 
     for pc in range(12):
         rotated = vec[pc:] + vec[:pc]
         maj_corr = _pearson_correlation(rotated, _KS_MAJOR_PROFILE)
-        if maj_corr > best_corr:
-            best_corr = maj_corr
-            best_key = CANONICAL_MAJOR_KEYS[pc]
+        scored.append((CANONICAL_MAJOR_KEYS[pc], maj_corr))
 
         min_corr = _pearson_correlation(rotated, _KS_MINOR_PROFILE)
-        if min_corr > best_corr:
-            best_corr = min_corr
-            best_key = CANONICAL_MINOR_KEYS[pc]
+        scored.append((CANONICAL_MINOR_KEYS[pc], min_corr))
 
-    confidence = max(0.0, min(1.0, best_corr))
-    return best_key, confidence
+    scored.sort(key=lambda item: -item[1])
+    return [(key, max(0.0, min(1.0, corr))) for key, corr in scored[:top_k]]
+
+
+def estimate_key_from_profile(profile: Sequence[float]) -> tuple[str, float]:
+    """Run Krumhansl-Schmuckler correlation across all 24 keys on a 12-bin pitch profile."""
+    ranked = rank_keys_from_profile(profile, top_k=1)
+    if not ranked:
+        return "C Major", 0.0
+    return ranked[0]
 
 
 def estimate_key_from_chords(
