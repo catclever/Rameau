@@ -73,6 +73,44 @@ CANONICAL_MINOR_KEYS: tuple[str, ...] = (
     "B Minor",
 )
 
+GUITAR_OPEN_CHORDS: frozenset[str] = frozenset(
+    {
+        "C",
+        "A",
+        "G",
+        "E",
+        "D",
+        "Am",
+        "Em",
+        "Dm",
+        "C7",
+        "A7",
+        "G7",
+        "E7",
+        "D7",
+        "Am7",
+        "Em7",
+        "Dm7",
+        "Cmaj7",
+        "Gmaj7",
+        "Dmaj7",
+        "Amaj7",
+        "Emaj7",
+        "Dsus2",
+        "Dsus4",
+        "Asus2",
+        "Asus4",
+        "Esus4",
+        "Gsus4",
+        "Cadd9",
+        "G6",
+        "D6",
+        "A6",
+        "E6",
+        "C6",
+    }
+)
+
 _SHARP_ORDER: tuple[str, ...] = ("F#", "C#", "G#", "D#", "A#", "E#", "B#")
 _FLAT_ORDER: tuple[str, ...] = ("Bb", "Eb", "Ab", "Db", "Gb", "Cb", "Fb")
 
@@ -276,6 +314,17 @@ class KeySignature:
     accidentals: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class CapoRecommendation:
+    """Guitar capo position scoring entry for open-chord playability."""
+
+    capo: int
+    play_key: str | None
+    open_chord_ratio: float
+    barre_count: int
+    score: float
+
+
 def _clean_accidentals(text: str) -> str:
     return text.replace("♯", "#").replace("♭", "b").strip()
 
@@ -445,12 +494,10 @@ def normalize_chord_label(label: str) -> str:
 
 
 def transpose_chord(chord: str, semitones: int, *, prefer_flats: bool = False) -> str:
-    """Transpose a chord label (including optional slash bass) by a semitone offset."""
+    """Transpose (and enharmonically respell) a chord label by a semitone offset."""
     normalized = normalize_chord_label(chord)
     if normalized == "N":
         return "N"
-    if semitones == 0:
-        return normalized
 
     if "/" in normalized:
         main_part, bass_part = normalized.split("/", 1)
@@ -473,6 +520,84 @@ def transpose_chord(chord: str, semitones: int, *, prefer_flats: bool = False) -
             return f"{new_root}{quality}/{new_bass}"
 
     return f"{new_root}{quality}"
+
+
+def is_open_guitar_chord(chord: str) -> bool:
+    """Return True if the normalized base chord is a standard open guitar shape."""
+    normalized = normalize_chord_label(chord)
+    if normalized == "N":
+        return False
+
+    base_part = normalized.split("/", 1)[0]
+    match = _CHORD_ROOT_RE.match(base_part)
+    if not match:
+        return False
+
+    letter, accidental, quality = match.groups()
+    root_pc = _NOTE_TO_PC.get(f"{letter.upper()}{accidental}")
+    if root_pc is None:
+        return False
+
+    canonical_base = f"{SHARP_PITCH_NAMES[root_pc]}{quality}"
+    return canonical_base in GUITAR_OPEN_CHORDS
+
+
+def recommend_capo(
+    chords: Sequence[str],
+    target_key: str | None = None,
+    *,
+    max_capo: int = 7,
+) -> list[CapoRecommendation]:
+    """Rank guitar capo positions 0..max_capo by open-chord playability."""
+    if max_capo < 0:
+        raise ValueError("max_capo must be >= 0.")
+
+    valid_chords = [
+        normalized
+        for raw in chords
+        if (normalized := normalize_chord_label(raw)) != "N"
+    ]
+    total = len(valid_chords)
+    clean_target = target_key.strip() if target_key and target_key.strip() else None
+
+    recommendations: list[CapoRecommendation] = []
+    for capo in range(max_capo + 1):
+        play_key: str | None = None
+        if clean_target is not None:
+            try:
+                play_key = transpose_key(clean_target, -capo)
+            except ValueError:
+                play_key = clean_target
+
+        prefer_flats = key_prefers_flats(play_key) if play_key else False
+        if total > 0:
+            open_count = sum(
+                1
+                for chord in valid_chords
+                if is_open_guitar_chord(
+                    transpose_chord(chord, -capo, prefer_flats=prefer_flats)
+                )
+            )
+            barre_count = total - open_count
+            ratio = open_count / total
+        else:
+            barre_count = 0
+            ratio = 0.0
+
+        open_chord_ratio = round(ratio, 4)
+        score = round(ratio * 100.0 - capo * 1.5, 2)
+        recommendations.append(
+            CapoRecommendation(
+                capo=capo,
+                play_key=play_key,
+                open_chord_ratio=open_chord_ratio,
+                barre_count=barre_count,
+                score=score,
+            )
+        )
+
+    recommendations.sort(key=lambda rec: (-rec.score, rec.capo))
+    return recommendations
 
 
 def chord_pitch_class_weights(chord: str) -> dict[int, float]:

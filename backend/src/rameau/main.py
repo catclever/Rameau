@@ -12,15 +12,20 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from rameau import __version__
 from rameau.config import Settings, get_settings
 from rameau.db import connect, init_db
 from rameau.schemas import (
+    AlignedChordSheetResponse,
+    AlignSheetRequest,
     AudioJobCreateRequest,
+    CapoRecommendationResponse,
     ChordProCreateRequest,
     ChordSegmentResponse,
     HealthResponse,
+    InlineChordResponse,
     JobCreateResponse,
     JobResponse,
     JobStatus,
@@ -31,6 +36,8 @@ from rameau.schemas import (
     MusicLyricResponse,
     ResolvedTrackUrlResponse,
     SearchSource,
+    SheetFormat,
+    SheetLineResponse,
     SongChordsResponse,
     SongDetailResponse,
     SongResponse,
@@ -38,6 +45,13 @@ from rameau.schemas import (
     TrackSearchResponse,
 )
 from rameau.services.audio_io import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_BYTES
+from rameau.services.chord_sheet import (
+    AlignedChordSheet,
+    align_chords_and_lyrics,
+    render_chordpro,
+    render_html_sheet,
+    render_text_sheet,
+)
 from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
 from rameau.services.music_search import (
     MusicSourceError,
@@ -72,6 +86,82 @@ def _cleanup_uploaded_file(saved_path: Path, song_dir: Path) -> None:
         song_dir.rmdir()
     except OSError:
         pass
+
+
+def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
+    """Convert an AlignedChordSheet dataclass into its Pydantic response model."""
+    key_sig = (
+        KeySignatureResponse(
+            count=sheet.key_signature.count,
+            type=sheet.key_signature.type,
+            accidentals=list(sheet.key_signature.accidentals),
+        )
+        if sheet.key_signature is not None
+        else None
+    )
+    return AlignedChordSheetResponse(
+        title=sheet.title,
+        artist=sheet.artist,
+        original_key=sheet.original_key,
+        target_key=sheet.target_key,
+        semitone_shift=sheet.semitone_shift,
+        capo=sheet.capo,
+        play_key=sheet.play_key,
+        key_signature=key_sig,
+        capo_recommendations=[
+            CapoRecommendationResponse(
+                capo=rec.capo,
+                play_key=rec.play_key,
+                open_chord_ratio=rec.open_chord_ratio,
+                barre_count=rec.barre_count,
+                score=rec.score,
+            )
+            for rec in sheet.capo_recommendations
+        ],
+        credits=list(sheet.credits),
+        lines=[
+            SheetLineResponse(
+                kind=line.kind,
+                label=line.label,
+                start_sec=line.start_sec,
+                end_sec=line.end_sec,
+                text=line.text,
+                chords=[
+                    InlineChordResponse(
+                        char_index=ic.char_index,
+                        chord=ic.chord,
+                        original_chord=ic.original_chord,
+                        timestamp_sec=ic.timestamp_sec,
+                    )
+                    for ic in line.chords
+                ],
+            )
+            for line in sheet.lines
+        ],
+        has_lyrics=sheet.has_lyrics,
+    )
+
+
+def _render_sheet_response(
+    sheet: AlignedChordSheet,
+    sheet_format: SheetFormat,
+) -> AlignedChordSheetResponse | PlainTextResponse | HTMLResponse:
+    if sheet_format == "chordpro":
+        return PlainTextResponse(
+            render_chordpro(sheet),
+            media_type="text/plain; charset=utf-8",
+        )
+    if sheet_format == "text":
+        return PlainTextResponse(
+            render_text_sheet(sheet),
+            media_type="text/plain; charset=utf-8",
+        )
+    if sheet_format == "html":
+        return HTMLResponse(
+            render_html_sheet(sheet),
+            media_type="text/html; charset=utf-8",
+        )
+    return _sheet_to_response(sheet)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -234,6 +324,103 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine=str(engine_raw) if engine_raw is not None else None,
             chords=chords,
         )
+
+    @api.post("/sheets/align", response_model=None, tags=["sheets"])
+    def align_sheet(
+        payload: AlignSheetRequest,
+    ) -> AlignedChordSheetResponse | PlainTextResponse | HTMLResponse:
+        try:
+            sheet = align_chords_and_lyrics(
+                [item.model_dump() for item in payload.chords],
+                payload.lrc_text,
+                title=payload.title,
+                artist=payload.artist,
+                original_key=payload.original_key,
+                semitone_shift=payload.semitone_shift,
+                capo=payload.capo,
+                duration_sec=payload.duration_sec,
+                line_start_snap_sec=payload.line_start_snap_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        return _render_sheet_response(sheet, payload.format)
+
+    @api.get("/songs/{song_id}/sheet", response_model=None, tags=["sheets"])
+    def get_song_sheet(
+        song_id: str,
+        semitone_shift: int = Query(default=0, ge=-12, le=12),
+        capo: int = Query(default=0, ge=0, le=7),
+        line_start_snap_sec: float = Query(default=0.12, ge=0.0, le=0.5),
+        sheet_format: SheetFormat = Query(default="json", alias="format"),
+    ) -> AlignedChordSheetResponse | PlainTextResponse | HTMLResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        chords_asset = get_asset(cfg.db_path, song_id, "chords_json")
+        if chords_asset is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Chord analysis is not available for song '{song_id}' "
+                    f"(current status: '{song['status']}')."
+                ),
+            )
+
+        chords_path = Path(chords_asset["rel_path"])
+        if not chords_path.is_absolute():
+            chords_path = cfg.data_dir / chords_path
+        if not chords_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Chord analysis artifact is missing on disk for song '{song_id}' "
+                    f"(current status: '{song['status']}')."
+                ),
+            )
+
+        try:
+            payload = json.loads(chords_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to read chords artifact for song '{song_id}': {exc}",
+            ) from exc
+
+        lrc_text: str | None = None
+        lrc_asset = get_asset(cfg.db_path, song_id, "lyrics_lrc")
+        if lrc_asset is not None:
+            lrc_path = Path(lrc_asset["rel_path"])
+            if not lrc_path.is_absolute():
+                lrc_path = cfg.data_dir / lrc_path
+            if lrc_path.is_file():
+                try:
+                    lrc_text = lrc_path.read_text(encoding="utf-8")
+                except OSError:
+                    lrc_text = None
+
+        original_key_raw = payload.get("original_key") or song.get("original_key")
+        original_key = str(original_key_raw).strip() if original_key_raw else None
+        raw_duration = payload.get("duration_sec")
+
+        sheet = align_chords_and_lyrics(
+            payload.get("chords") or [],
+            lrc_text,
+            title=song["title"],
+            artist=song.get("artist"),
+            original_key=original_key,
+            semitone_shift=semitone_shift,
+            capo=capo,
+            duration_sec=float(raw_duration) if raw_duration is not None else None,
+            line_start_snap_sec=line_start_snap_sec,
+        )
+        return _render_sheet_response(sheet, sheet_format)
 
     @api.post(
         "/songs/from-chordpro",

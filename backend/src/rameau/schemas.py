@@ -10,6 +10,7 @@ SongSourceType = Literal["audio", "chordpro"]
 JobStatus = Literal["queued", "running", "completed", "failed"]
 SearchSource = Literal["qq", "netease", "youtube", "all"]
 LxSource = Literal["tx", "wy", "kw", "kg", "mg"]
+SheetFormat = Literal["json", "chordpro", "text", "html"]
 
 
 class HealthResponse(BaseModel):
@@ -136,6 +137,77 @@ class SongChordsResponse(BaseModel):
     duration_sec: float | None = None
     engine: str | None = None
     chords: list[ChordSegmentResponse] = Field(default_factory=list)
+
+
+class ChordInputItem(BaseModel):
+    """Input timestamped chord segment for standalone sheet alignment."""
+
+    start_sec: float = Field(..., ge=0.0)
+    end_sec: float = Field(..., ge=0.0)
+    chord: str = Field(..., min_length=1)
+    confidence: float | None = None
+
+
+class AlignSheetRequest(BaseModel):
+    """Request payload for POST /api/v1/sheets/align."""
+
+    title: str = Field(default="Untitled")
+    artist: str | None = None
+    original_key: str | None = None
+    chords: list[ChordInputItem] = Field(default_factory=list)
+    lrc_text: str | None = None
+    semitone_shift: int = Field(default=0, ge=-12, le=12)
+    capo: int = Field(default=0, ge=0, le=7)
+    duration_sec: float | None = Field(default=None, ge=0.0)
+    line_start_snap_sec: float = Field(default=0.12, ge=0.0, le=0.5)
+    format: SheetFormat = "json"
+
+
+class CapoRecommendationResponse(BaseModel):
+    """Guitar capo playability recommendation entry."""
+
+    capo: int
+    play_key: str | None = None
+    open_chord_ratio: float
+    barre_count: int
+    score: float
+
+
+class InlineChordResponse(BaseModel):
+    """Chord anchored at a character offset within a lyric or instrumental line."""
+
+    char_index: int
+    chord: str
+    original_chord: str
+    timestamp_sec: float
+
+
+class SheetLineResponse(BaseModel):
+    """Single row of an aligned chord sheet."""
+
+    kind: Literal["lyric", "instrumental"]
+    label: str | None = None
+    start_sec: float
+    end_sec: float
+    text: str
+    chords: list[InlineChordResponse] = Field(default_factory=list)
+
+
+class AlignedChordSheetResponse(BaseModel):
+    """Structured JSON payload for an aligned chord-and-lyric sheet."""
+
+    title: str
+    artist: str | None = None
+    original_key: str | None = None
+    target_key: str | None = None
+    semitone_shift: int = 0
+    capo: int = 0
+    play_key: str | None = None
+    key_signature: KeySignatureResponse | None = None
+    capo_recommendations: list[CapoRecommendationResponse] = Field(default_factory=list)
+    credits: list[str] = Field(default_factory=list)
+    lines: list[SheetLineResponse] = Field(default_factory=list)
+    has_lyrics: bool = False
 
 
 class TrackCandidateResponse(BaseModel):
