@@ -121,7 +121,7 @@ def test_worker_run_once_executes_stub_and_unknown_type(tmp_path: Path) -> None:
     settings.ensure_dirs()
     init_db(settings.db_path)
 
-    enqueue_job(settings.db_path, job_type="analyze_audio")
+    enqueue_job(settings.db_path, job_type="align_vocal")
     enqueue_job(settings.db_path, job_type="nonexistent_job")
 
     worker = Worker(settings, worker_id="test-worker")

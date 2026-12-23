@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query, status
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from rameau import __version__
@@ -15,20 +18,43 @@ from rameau.db import connect, init_db
 from rameau.schemas import (
     AudioJobCreateRequest,
     ChordProCreateRequest,
+    ChordSegmentResponse,
     HealthResponse,
     JobCreateResponse,
     JobResponse,
     JobStatus,
+    KeySignatureResponse,
+    SongChordsResponse,
     SongDetailResponse,
     SongResponse,
 )
+from rameau.services.audio_io import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_BYTES
 from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
+from rameau.services.music_theory import (
+    get_key_signature,
+    key_prefers_flats,
+    normalize_chord_label,
+    transpose_chord,
+    transpose_key,
+)
 from rameau.services.songs import (
     create_audio_song,
     create_chordpro_song,
+    get_asset,
     get_song_detail,
     list_songs,
 )
+
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _cleanup_uploaded_file(saved_path: Path, song_dir: Path) -> None:
+    """Remove a partially written upload file and its song directory if empty."""
+    saved_path.unlink(missing_ok=True)
+    try:
+        song_dir.rmdir()
+    except OSError:
+        pass
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -98,6 +124,100 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return SongDetailResponse(**detail)
 
+    @api.get("/songs/{song_id}/chords", response_model=SongChordsResponse, tags=["songs"])
+    def get_song_chords(
+        song_id: str,
+        semitone_shift: int = Query(default=0, ge=-12, le=12),
+    ) -> SongChordsResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        asset = get_asset(cfg.db_path, song_id, "chords_json")
+        if asset is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Chord analysis is not available for song '{song_id}' "
+                    f"(current status: '{song['status']}')."
+                ),
+            )
+
+        chords_path = Path(asset["rel_path"])
+        if not chords_path.is_absolute():
+            chords_path = cfg.data_dir / chords_path
+        if not chords_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Chord analysis artifact is missing on disk for song '{song_id}' "
+                    f"(current status: '{song['status']}')."
+                ),
+            )
+
+        try:
+            payload = json.loads(chords_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to read chords artifact for song '{song_id}': {exc}",
+            ) from exc
+
+        original_key_raw = payload.get("original_key") or song.get("original_key")
+        original_key = str(original_key_raw).strip() if original_key_raw else None
+
+        target_key: str | None = None
+        key_signature: KeySignatureResponse | None = None
+        prefer_flats = False
+        if original_key:
+            try:
+                target_key = transpose_key(original_key, semitone_shift)
+                sig = get_key_signature(target_key)
+                key_signature = KeySignatureResponse(
+                    count=sig.count,
+                    type=sig.type,
+                    accidentals=sig.accidentals,
+                )
+                prefer_flats = key_prefers_flats(target_key)
+            except ValueError:
+                target_key = original_key
+
+        chords: list[ChordSegmentResponse] = []
+        for item in payload.get("chords") or []:
+            original_chord = normalize_chord_label(str(item["chord"]))
+            transposed_chord = transpose_chord(
+                original_chord,
+                semitone_shift,
+                prefer_flats=prefer_flats,
+            )
+            raw_conf = item.get("confidence")
+            chords.append(
+                ChordSegmentResponse(
+                    start_sec=float(item["start_sec"]),
+                    end_sec=float(item["end_sec"]),
+                    chord=transposed_chord,
+                    original_chord=original_chord,
+                    confidence=float(raw_conf) if raw_conf is not None else None,
+                )
+            )
+
+        raw_duration = payload.get("duration_sec")
+        engine_raw = payload.get("engine")
+        return SongChordsResponse(
+            song_id=song_id,
+            title=song["title"],
+            original_key=original_key,
+            target_key=target_key,
+            semitone_shift=semitone_shift,
+            key_signature=key_signature,
+            duration_sec=float(raw_duration) if raw_duration is not None else None,
+            engine=str(engine_raw) if engine_raw is not None else None,
+            chords=chords,
+        )
+
     @api.post(
         "/songs/from-chordpro",
         response_model=SongResponse,
@@ -134,6 +254,82 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             source_ref=payload.source_ref,
             job_type=payload.job_type,
         )
+        return JobCreateResponse(song=SongResponse(**song), job=JobResponse(**job))
+
+    @api.post(
+        "/songs/upload",
+        response_model=JobCreateResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["songs"],
+    )
+    async def upload_audio_song(
+        file: UploadFile = File(...),
+        title: str | None = Form(default=None),
+        artist: str | None = Form(default=None),
+    ) -> JobCreateResponse:
+        filename = (file.filename or "").strip()
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_AUDIO_EXTENSIONS:
+            await file.close()
+            allowed = ", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Unsupported audio file extension '{ext or '(none)'}'. "
+                    f"Allowed extensions: {allowed}."
+                ),
+            )
+
+        song_id = str(uuid.uuid4())
+        song_dir = cfg.songs_dir / song_id
+        song_dir.mkdir(parents=True, exist_ok=True)
+        saved_path = song_dir / f"source{ext}"
+
+        total_bytes = 0
+        try:
+            with saved_path.open("wb") as out_file:
+                while True:
+                    chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=(
+                                f"Uploaded file exceeds maximum allowed size "
+                                f"of {MAX_UPLOAD_BYTES} bytes."
+                            ),
+                        )
+                    out_file.write(chunk)
+            if total_bytes == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded audio file must not be empty.",
+                )
+        except Exception:
+            _cleanup_uploaded_file(saved_path, song_dir)
+            raise
+        finally:
+            await file.close()
+
+        resolved_title = (
+            (title or "").strip() or Path(file.filename or "untitled").stem or "untitled"
+        )
+        resolved_artist = (artist or "").strip() or None
+
+        try:
+            song, job = create_audio_song(
+                cfg.db_path,
+                title=resolved_title,
+                artist=resolved_artist,
+                source_ref=str(saved_path),
+                song_id=song_id,
+            )
+        except Exception:
+            _cleanup_uploaded_file(saved_path, song_dir)
+            raise
+
         return JobCreateResponse(song=SongResponse(**song), job=JobResponse(**job))
 
     @api.get("/jobs", response_model=list[JobResponse], tags=["jobs"])

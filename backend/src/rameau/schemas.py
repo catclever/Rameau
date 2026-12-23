@@ -102,3 +102,35 @@ class JobCreateResponse(BaseModel):
 
     song: SongResponse
     job: JobResponse
+
+
+class KeySignatureResponse(BaseModel):
+    """Key signature accidentals metadata for a target musical key."""
+
+    count: int
+    type: Literal["sharp", "flat", "none"]
+    accidentals: list[str]
+
+
+class ChordSegmentResponse(BaseModel):
+    """A timestamped chord segment with optional real-time transposition applied."""
+
+    start_sec: float
+    end_sec: float
+    chord: str
+    original_chord: str
+    confidence: float | None = None
+
+
+class SongChordsResponse(BaseModel):
+    """Response payload for GET /api/v1/songs/{song_id}/chords."""
+
+    song_id: str
+    title: str
+    original_key: str | None = None
+    target_key: str | None = None
+    semitone_shift: int = 0
+    key_signature: KeySignatureResponse | None = None
+    duration_sec: float | None = None
+    engine: str | None = None
+    chords: list[ChordSegmentResponse] = Field(default_factory=list)

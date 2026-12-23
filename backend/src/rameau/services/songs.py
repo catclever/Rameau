@@ -96,12 +96,13 @@ def create_audio_song(
     artist: str | None,
     source_ref: str,
     job_type: str = "analyze_audio",
+    song_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create a pending audio song and enqueue its analysis job in one atomic transaction."""
-    song_id = str(uuid.uuid4())
+    resolved_song_id = song_id or str(uuid.uuid4())
     now = utc_now()
     clean_title = title.strip()
-    clean_artist = artist.strip() if artist else None
+    clean_artist = artist.strip() or None if artist else None
     clean_ref = source_ref.strip()
 
     conn = connect(db_path)
@@ -115,18 +116,123 @@ def create_audio_song(
                 )
                 VALUES (?, ?, ?, 'audio', ?, NULL, NULL, 'pending', ?, ?)
                 """,
-                (song_id, clean_title, clean_artist, clean_ref, now, now),
+                (resolved_song_id, clean_title, clean_artist, clean_ref, now, now),
             )
-            song_row = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+            song_row = conn.execute(
+                "SELECT * FROM songs WHERE id = ?", (resolved_song_id,)
+            ).fetchone()
             assert song_row is not None
             job = enqueue_job(
                 db_path,
                 job_type=job_type,
-                song_id=song_id,
+                song_id=resolved_song_id,
                 payload={"source_ref": clean_ref, "title": clean_title},
                 conn=conn,
             )
             return _row_to_song(song_row), job
+    finally:
+        conn.close()
+
+
+def upsert_asset(
+    db_path: Path,
+    *,
+    song_id: str,
+    asset_type: str,
+    rel_path: str,
+    semitone_shift: int = 0,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Insert or update a cached derivative asset for a song."""
+    asset_id = str(uuid.uuid4())
+    now = utc_now()
+    meta_json = json.dumps(meta or {})
+
+    conn = connect(db_path)
+    try:
+        with transaction(conn, immediate=True):
+            conn.execute(
+                """
+                INSERT INTO assets (
+                    id, song_id, asset_type, rel_path, semitone_shift, meta_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(song_id, asset_type, semitone_shift)
+                DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    meta_json = excluded.meta_json
+                """,
+                (asset_id, song_id, asset_type, rel_path, semitone_shift, meta_json, now),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM assets
+                WHERE song_id = ? AND asset_type = ? AND semitone_shift = ?
+                """,
+                (song_id, asset_type, semitone_shift),
+            ).fetchone()
+            assert row is not None
+            return _row_to_asset(row)
+    finally:
+        conn.close()
+
+
+def get_asset(
+    db_path: Path,
+    song_id: str,
+    asset_type: str,
+    semitone_shift: int = 0,
+) -> dict[str, Any] | None:
+    """Return a single cached asset for a song, or None if not found."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM assets
+            WHERE song_id = ? AND asset_type = ? AND semitone_shift = ?
+            """,
+            (song_id, asset_type, semitone_shift),
+        ).fetchone()
+        return _row_to_asset(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def update_song_status(
+    db_path: Path,
+    song_id: str,
+    *,
+    status: str,
+    original_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Update a song's status and optionally original_key, returning the updated song or None."""
+    now = utc_now()
+    conn = connect(db_path)
+    try:
+        with transaction(conn, immediate=True):
+            if original_key is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE songs
+                    SET status = ?, original_key = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, original_key, now, song_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE songs
+                    SET status = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, now, song_id),
+                )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+            assert row is not None
+            return _row_to_song(row)
     finally:
         conn.close()
 
