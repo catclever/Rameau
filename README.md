@@ -25,7 +25,7 @@ Rameau/
 │   └── architecture.md   # 工程架构、拓扑与队列设计说明
 ├── data/                 # 运行时持久化产物目录（已忽略）
 ├── mutagen.yml           # Mac <-> PVE 双向同步配置
-└── .vscode/settings.json # 项目主题色（古铜松香棕 #8C6239）
+└── .vscode/settings.json # 项目主题色（勃艮第酒红 #722F37）
 ```
 
 > `frontend/`（纯客户端 Web 交互工作台）将在后端核心接口稳定后初始化。
