@@ -32,6 +32,7 @@ _LRC_GENERIC_TAG_RE = re.compile(r"^\s*\[[a-zA-Z_][a-zA-Z0-9_-]*\s*:[^\]]*\]\s*$
 _LRC_LEADING_TS_BLOCK_RE = re.compile(r"^(\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\])+")
 _LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _INLINE_WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 _ZH_CREDIT_RE = re.compile(
     r"^(词|曲|作词|作曲|编曲|制作人|吉他|混音|母带|录音|演唱|原唱|词曲)\s*[:：]"
@@ -778,6 +779,31 @@ def _format_timestamp_mmss(seconds: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
+def _sanitize_audio_src(audio_src: str | None) -> str | None:
+    """Allow safe http(s), absolute, or relative audio URLs; reject dangerous schemes."""
+    if not audio_src:
+        return None
+    cleaned = audio_src.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")):
+        return cleaned
+    if cleaned.startswith("//"):
+        return None
+    if cleaned.startswith(("/", "./", "../")):
+        return cleaned
+    if _URI_SCHEME_RE.match(cleaned):
+        return None
+    first_seg = re.split(r"[/?#]", cleaned, maxsplit=1)[0]
+    if ":" in first_seg:
+        return None
+    return cleaned
+
+
 def _safe_json_for_script(payload: dict[str, Any]) -> str:
     raw = json.dumps(payload, ensure_ascii=False)
     return (
@@ -841,11 +867,12 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
 
 
 def _render_html_lyric_line(line: SheetLine) -> str:
+    attrs = f'data-start="{line.start_sec:.3f}" data-end="{line.end_sec:.3f}"'
     text = line.text
     if not line.chords:
         safe_text = html.escape(text, quote=True)
         return (
-            '<div class="sheet-line lyric-line">'
+            f'<div class="sheet-line lyric-line" {attrs}>'
             f'<span class="lyric-pair"><span class="chord-slot">&nbsp;</span>'
             f'<span class="lyric-text">{safe_text}</span></span></div>'
         )
@@ -885,10 +912,11 @@ def _render_html_lyric_line(line: SheetLine) -> str:
             f'<span class="lyric-text">{seg_text}</span></span>'
         )
 
-    return f'<div class="sheet-line lyric-line">{"".join(segments)}</div>'
+    return f'<div class="sheet-line lyric-line" {attrs}>{"".join(segments)}</div>'
 
 
 def _render_html_instrumental_line(line: SheetLine) -> str:
+    attrs = f'data-start="{line.start_sec:.3f}" data-end="{line.end_sec:.3f}"'
     label_html = (
         f'<span class="section-pill">{html.escape(line.label, quote=True)}</span>'
         if line.label
@@ -905,7 +933,7 @@ def _render_html_instrumental_line(line: SheetLine) -> str:
             f'data-ts="{ic.timestamp_sec:.3f}" title="{tip}">{safe_chord}</span>'
         )
     return (
-        '<div class="sheet-line inst-line">'
+        f'<div class="sheet-line inst-line" {attrs}>'
         f'{label_html}<div class="inst-chords">{"".join(badges)}</div></div>'
     )
 
@@ -1038,6 +1066,40 @@ select.capo-select {
   color: var(--burgundy);
 }
 .toolbar-spacer { flex: 1 1 auto; }
+.audio-bar {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+#rameau-audio {
+  flex: 1 1 240px;
+  height: 34px;
+  max-width: 100%;
+}
+.now-chord-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  min-width: 82px;
+  text-align: center;
+  background: var(--burgundy);
+  color: #FFFFFF;
+  border-radius: 999px;
+  padding: 4px 12px;
+}
+.autoscroll-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
 .credits {
   margin: 0 0 18px;
   padding: 10px 14px;
@@ -1054,9 +1116,24 @@ select.capo-select {
 }
 .sheet-line {
   margin-bottom: 18px;
+  border-radius: 8px;
+  transition: background 0.16s, box-shadow 0.16s;
 }
 .sheet-line:last-child {
   margin-bottom: 0;
+}
+.has-audio .sheet-line {
+  cursor: pointer;
+  padding: 4px 8px;
+  margin-left: -8px;
+  margin-right: -8px;
+}
+.has-audio .sheet-line:hover {
+  background: #FBF5F6;
+}
+.sheet-line.is-active-line {
+  background: #F9EFF1;
+  box-shadow: inset 3px 0 0 var(--burgundy);
 }
 .lyric-line {
   display: flex;
@@ -1089,6 +1166,16 @@ select.capo-select {
   margin: 0 4px 3px 0;
   line-height: 1.3;
   cursor: help;
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+}
+.has-audio .chord-badge {
+  cursor: pointer;
+}
+.chord-badge.is-active-chord {
+  background: var(--burgundy);
+  color: #FFFFFF;
+  box-shadow: 0 2px 6px rgba(114, 47, 55, 0.35);
+  transform: translateY(-1px);
 }
 .lyric-text {
   font-size: 1.08rem;
@@ -1104,6 +1191,11 @@ select.capo-select {
   background: var(--parchment);
   border-radius: 10px;
   border: 1px dashed #DAC9CC;
+}
+.has-audio .inst-line {
+  margin-left: 0;
+  margin-right: 0;
+  padding: 10px 12px;
 }
 .section-pill {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1132,15 +1224,22 @@ select.capo-select {
 }
 @media print {
   body { background: #FFFFFF; }
-  .toolbar { display: none !important; }
+  .toolbar, .audio-bar { display: none !important; }
   .page { max-width: none; padding: 0; }
   .sheet-body {
     border: none;
     box-shadow: none;
     padding: 0;
   }
-  .chord-badge {
+  .sheet-line.is-active-line {
     background: none;
+    box-shadow: none;
+  }
+  .chord-badge, .chord-badge.is-active-chord {
+    background: none;
+    color: var(--burgundy);
+    box-shadow: none;
+    transform: none;
     padding: 0 4px 0 0;
   }
 }
@@ -1243,6 +1342,14 @@ _HTML_SCRIPT = r"""(function () {
   const playPill = document.getElementById("meta-play-pill");
   const capoSel = document.getElementById("capo-select");
   const copyBtn = document.getElementById("btn-copy-cpro");
+  const audioEl = document.getElementById("rameau-audio");
+  const nowPill = document.getElementById("now-chord-pill");
+  const autoScrollChk = document.getElementById("chk-autoscroll");
+
+  const lineEls = Array.from(document.querySelectorAll(".sheet-line"));
+  const badgeEls = Array.from(document.querySelectorAll(".chord-badge"));
+  let activeLineEl = null;
+  let activeBadgeEl = null;
 
   function fmtSig(sig) {
     if (!sig || sig.count === 0) return "";
@@ -1273,6 +1380,61 @@ _HTML_SCRIPT = r"""(function () {
     });
   }
 
+  function syncPlayback(allowScroll) {
+    if (!audioEl) return;
+    const t = Number(audioEl.currentTime || 0);
+
+    let nextLine = null;
+    for (let i = 0; i < lineEls.length; i += 1) {
+      const el = lineEls[i];
+      const s = Number(el.getAttribute("data-start"));
+      const e = Number(el.getAttribute("data-end"));
+      if (!Number.isNaN(s) && !Number.isNaN(e) && t >= s && t < e) {
+        nextLine = el;
+        break;
+      }
+    }
+
+    if (nextLine !== activeLineEl) {
+      if (activeLineEl) activeLineEl.classList.remove("is-active-line");
+      activeLineEl = nextLine;
+      if (activeLineEl) {
+        activeLineEl.classList.add("is-active-line");
+        if (allowScroll && autoScrollChk && autoScrollChk.checked) {
+          activeLineEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+    }
+
+    let nextBadge = null;
+    const candidates = activeLineEl
+      ? Array.from(activeLineEl.querySelectorAll(".chord-badge"))
+      : badgeEls;
+    for (let j = 0; j < candidates.length; j += 1) {
+      const b = candidates[j];
+      const ts = Number(b.getAttribute("data-ts"));
+      if (!Number.isNaN(ts) && ts <= t + 0.05) {
+        nextBadge = b;
+      }
+    }
+    if (!nextBadge && activeLineEl && candidates.length) {
+      const firstTs = Number(candidates[0].getAttribute("data-ts"));
+      if (!Number.isNaN(firstTs) && firstTs - t <= 0.15) {
+        nextBadge = candidates[0];
+      }
+    }
+
+    if (nextBadge !== activeBadgeEl) {
+      if (activeBadgeEl) activeBadgeEl.classList.remove("is-active-chord");
+      activeBadgeEl = nextBadge;
+      if (activeBadgeEl) activeBadgeEl.classList.add("is-active-chord");
+    }
+
+    if (nowPill) {
+      nowPill.textContent = activeBadgeEl ? ("Now: " + activeBadgeEl.textContent) : "Now: --";
+    }
+  }
+
   function renderAll() {
     const targetKey = currentTargetKey();
     const playKey = currentPlayKey(targetKey);
@@ -1300,10 +1462,12 @@ _HTML_SCRIPT = r"""(function () {
 
     refreshCapoLabels(targetKey);
 
-    document.querySelectorAll(".chord-badge").forEach(function (badge) {
+    badgeEls.forEach(function (badge) {
       const orig = badge.getAttribute("data-orig") || "";
       badge.textContent = transposeChord(orig, effShift, useFlats);
     });
+
+    if (audioEl) syncPlayback(false);
   }
 
   function buildChordPro() {
@@ -1348,6 +1512,34 @@ _HTML_SCRIPT = r"""(function () {
       out.push(parts.join(""));
     });
     return out.join("\n");
+  }
+
+  function seekAndPlay(sec) {
+    if (!audioEl || Number.isNaN(sec)) return;
+    audioEl.currentTime = Math.max(0, sec);
+    if (audioEl.paused) {
+      const p = audioEl.play();
+      if (p && typeof p.catch === "function") p.catch(function () {});
+    }
+    syncPlayback(false);
+  }
+
+  if (audioEl) {
+    audioEl.addEventListener("timeupdate", function () { syncPlayback(true); });
+    audioEl.addEventListener("seeked", function () { syncPlayback(false); });
+
+    badgeEls.forEach(function (badge) {
+      badge.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        seekAndPlay(Number(badge.getAttribute("data-ts")));
+      });
+    });
+
+    lineEls.forEach(function (el) {
+      el.addEventListener("click", function () {
+        seekAndPlay(Number(el.getAttribute("data-start")));
+      });
+    });
   }
 
   const btnDown = document.getElementById("btn-shift-down");
@@ -1410,7 +1602,11 @@ _HTML_SCRIPT = r"""(function () {
 """
 
 
-def render_html_sheet(sheet: AlignedChordSheet) -> str:
+def render_html_sheet(
+    sheet: AlignedChordSheet,
+    *,
+    audio_src: str | None = None,
+) -> str:
     """Render an AlignedChordSheet as a self-contained interactive HTML5 sheet viewer."""
     safe_title = html.escape(sheet.title, quote=True)
     safe_artist = html.escape(sheet.artist, quote=True) if sheet.artist else ""
@@ -1454,6 +1650,24 @@ def render_html_sheet(sheet: AlignedChordSheet) -> str:
             f'<option value="{fret}"{selected}>{html.escape(label, quote=True)}</option>'
         )
 
+    safe_audio_src = _sanitize_audio_src(audio_src)
+    audio_bar_html = ""
+    page_class = "page"
+    if safe_audio_src is not None:
+        page_class = "page has-audio"
+        escaped_src = html.escape(safe_audio_src, quote=True)
+        audio_bar_html = (
+            '    <div class="audio-bar">\n'
+            f'      <audio id="rameau-audio" controls preload="metadata" '
+            f'src="{escaped_src}"></audio>\n'
+            '      <span class="now-chord-pill" id="now-chord-pill">Now: --</span>\n'
+            '      <label class="autoscroll-toggle">\n'
+            '        <input type="checkbox" id="chk-autoscroll" checked>\n'
+            "        <span>Auto-scroll</span>\n"
+            "      </label>\n"
+            "    </div>\n"
+        )
+
     credits_html = ""
     if sheet.credits:
         credit_items = "<br>".join(html.escape(c, quote=True) for c in sheet.credits)
@@ -1482,7 +1696,7 @@ def render_html_sheet(sheet: AlignedChordSheet) -> str:
         f"<style>\n{_HTML_STYLE}</style>\n"
         "</head>\n"
         "<body>\n"
-        '<main class="page">\n'
+        f'<main class="{page_class}">\n'
         '  <header class="sheet-header">\n'
         '    <div class="brand">Rameau Chord Sheet</div>\n'
         f"    <h1>{safe_title}</h1>\n"
@@ -1507,6 +1721,7 @@ def render_html_sheet(sheet: AlignedChordSheet) -> str:
         '      <button type="button" class="btn btn-primary" id="btn-print">'
         "Print / PDF</button>\n"
         "    </div>\n"
+        f"{audio_bar_html}"
         "  </section>\n"
         f"  {credits_html}\n"
         '  <article class="sheet-body">\n'

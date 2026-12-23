@@ -20,7 +20,12 @@ from rameau.services.chord_sheet import (
     render_text_sheet,
 )
 from rameau.services.music_theory import is_open_guitar_chord, recommend_capo
-from rameau.services.songs import create_audio_song, update_song_status, upsert_asset
+from rameau.services.songs import (
+    create_audio_song,
+    create_chordpro_song,
+    update_song_status,
+    upsert_asset,
+)
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -330,6 +335,7 @@ def test_render_html_sheet_theme_controls_and_xss_escaping() -> None:
     assert 'id="capo-select"' in html_doc
     assert 'id="btn-copy-cpro"' in html_doc
     assert 'id="btn-print"' in html_doc
+    assert '<audio id="rameau-audio"' not in html_doc
 
     # Untrusted HTML tags must never appear unescaped in the rendered HTML body.
     html_body = html_doc.split('<script type="application/json"', 1)[0]
@@ -351,6 +357,58 @@ def test_render_html_sheet_theme_controls_and_xss_escaping() -> None:
     parsed = json.loads(raw_json_chunk)
     assert parsed["title"] == malicious_title
     assert parsed["original_key"] == "Eb Major"
+
+
+def test_render_html_sheet_with_audio_sync_and_unsafe_scheme_filtering() -> None:
+    sheet = align_chords_and_lyrics(
+        [
+            ChordSegment(0.0, 2.0, "C"),
+            ChordSegment(2.0, 4.0, "G"),
+            ChordSegment(4.0, 8.0, "Am"),
+        ],
+        "[00:04.00]Sing along with the audio\n",
+        title="Playalong Demo",
+        original_key="C Major",
+        duration_sec=8.0,
+    )
+
+    html_with_audio = render_html_sheet(sheet, audio_src="./song.mp3")
+    assert '<audio id="rameau-audio" controls preload="metadata" src="./song.mp3"></audio>' in (
+        html_with_audio
+    )
+    assert 'id="now-chord-pill"' in html_with_audio
+    assert 'id="chk-autoscroll"' in html_with_audio
+    assert 'class="page has-audio"' in html_with_audio
+    assert 'data-start="0.000" data-end="4.000"' in html_with_audio
+    assert 'data-start="4.000" data-end="8.000"' in html_with_audio
+    assert 'data-ts="4.000"' in html_with_audio
+    assert "timeupdate" in html_with_audio
+    assert "is-active-line" in html_with_audio
+    assert "is-active-chord" in html_with_audio
+    assert "scrollIntoView" in html_with_audio
+
+    # Safe URL forms are accepted.
+    for safe_url in (
+        "https://cdn.example.com/track.mp3",
+        "http://localhost:8000/track.mp3",
+        "/api/v1/songs/123/audio",
+        "../audio/track.mp3",
+        "track.mp3",
+    ):
+        rendered = render_html_sheet(sheet, audio_src=safe_url)
+        assert f'src="{safe_url}"' in rendered
+
+    # Unsafe schemes must be rejected and omit the audio player completely.
+    for unsafe_url in (
+        "javascript:alert(1)",
+        "  JavaScript:void(0)",
+        "data:audio/mpeg;base64,AAAA",
+        "vbscript:msgbox(1)",
+        "//evil.example.com/track.mp3",
+    ):
+        rendered = render_html_sheet(sheet, audio_src=unsafe_url)
+        assert '<audio id="rameau-audio"' not in rendered
+        assert "javascript:" not in rendered.lower()
 
 
 def test_sheets_align_api_all_formats(tmp_path: Path) -> None:
@@ -404,12 +462,17 @@ def test_sheets_align_api_all_formats(tmp_path: Path) -> None:
         assert "Let It Be - The Beatles" in resp_txt.text
         assert "Capo: 3 (Play in C Major)" in resp_txt.text
 
-        # 4. HTML format
-        resp_html = client.post("/api/v1/sheets/align", json={**base_payload, "format": "html"})
+        # 4. HTML format (with optional audio_src)
+        resp_html = client.post(
+            "/api/v1/sheets/align",
+            json={**base_payload, "format": "html", "audio_src": "./demo.mp3"},
+        )
         assert resp_html.status_code == 200
         assert "text/html" in resp_html.headers["content-type"]
         assert "<!DOCTYPE html>" in resp_html.text
         assert "#722F37" in resp_html.text
+        assert '<audio id="rameau-audio"' in resp_html.text
+        assert 'src="./demo.mp3"' in resp_html.text
 
 
 def test_get_song_sheet_api_statuses_and_formats(tmp_path: Path) -> None:
@@ -502,3 +565,90 @@ def test_get_song_sheet_api_statuses_and_formats(tmp_path: Path) -> None:
         assert resp_html.status_code == 200
         assert "<!DOCTYPE html>" in resp_html.text
         assert "故事的小黄花" in resp_html.text
+
+
+def test_get_song_audio_and_sheet_auto_links_audio(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    fake_mp3_bytes = b"ID3\x03\x00\x00\x00\x00\x00\x00rameau-demo-mp3-payload"
+
+    with TestClient(app) as client:
+        # 404 for unknown song
+        assert client.get("/api/v1/songs/does-not-exist/audio").status_code == 404
+
+        # 404 for ChordPro-only song (no audio file)
+        cpro_song = create_chordpro_song(
+            settings.db_path,
+            title="Acoustic Chart",
+            artist=None,
+            original_key="C Major",
+            chordpro_text="{title: Acoustic Chart}\n[C]Hello [G]world\n",
+        )
+        assert client.get(f"/api/v1/songs/{cpro_song['id']}/audio").status_code == 404
+
+        # Upload MP3 song -> GET /audio serves exact bytes with audio/mpeg
+        upload_resp = client.post(
+            "/api/v1/songs/upload",
+            files={"file": ("playalong.mp3", fake_mp3_bytes, "audio/mpeg")},
+            data={"title": "Playalong Song", "artist": "Rameau"},
+        )
+        assert upload_resp.status_code == 202
+        song_id = upload_resp.json()["song"]["id"]
+
+        audio_resp = client.get(f"/api/v1/songs/{song_id}/audio")
+        assert audio_resp.status_code == 200
+        assert audio_resp.content == fake_mp3_bytes
+        assert "audio/mpeg" in audio_resp.headers["content-type"]
+
+        # Attach chords.json -> GET /sheet?format=html auto-links /api/v1/songs/{id}/audio
+        song_dir = settings.songs_dir / song_id
+        (song_dir / "chords.json").write_text(
+            json.dumps(
+                {
+                    "original_key": "C Major",
+                    "duration_sec": 6.0,
+                    "engine": "chordino",
+                    "chords": [
+                        {"start_sec": 0.0, "end_sec": 3.0, "chord": "C"},
+                        {"start_sec": 3.0, "end_sec": 6.0, "chord": "G"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        upsert_asset(
+            settings.db_path,
+            song_id=song_id,
+            asset_type="chords_json",
+            rel_path=f"songs/{song_id}/chords.json",
+        )
+        update_song_status(settings.db_path, song_id, status="ready", original_key="C Major")
+
+        sheet_html = client.get(f"/api/v1/songs/{song_id}/sheet", params={"format": "html"})
+        assert sheet_html.status_code == 200
+        assert '<audio id="rameau-audio"' in sheet_html.text
+        assert f'src="/api/v1/songs/{song_id}/audio"' in sheet_html.text
+
+        # Fallback via normalized_wav asset when source_ref is a remote URL
+        remote_song, _job = create_audio_song(
+            settings.db_path,
+            title="Remote Track",
+            artist=None,
+            source_ref="https://example.com/watch?v=demo",
+        )
+        remote_id = remote_song["id"]
+        remote_dir = settings.songs_dir / remote_id
+        remote_dir.mkdir(parents=True, exist_ok=True)
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt "
+        (remote_dir / "normalized.wav").write_bytes(wav_bytes)
+        upsert_asset(
+            settings.db_path,
+            song_id=remote_id,
+            asset_type="normalized_wav",
+            rel_path=f"songs/{remote_id}/normalized.wav",
+        )
+
+        wav_resp = client.get(f"/api/v1/songs/{remote_id}/audio")
+        assert wav_resp.status_code == 200
+        assert wav_resp.content == wav_bytes
+        assert "audio/wav" in wav_resp.headers["content-type"]

@@ -160,6 +160,7 @@ class AlignSheetRequest(BaseModel):
     capo: int = Field(default=0, ge=0, le=7)
     duration_sec: float | None = Field(default=None, ge=0.0)
     line_start_snap_sec: float = Field(default=0.12, ge=0.0, le=0.5)
+    audio_src: str | None = None
     format: SheetFormat = "json"
 
 

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
 from rameau import __version__
 from rameau.config import Settings, get_settings
@@ -78,6 +80,17 @@ from rameau.services.songs import (
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
+_AUDIO_MIME_FALLBACKS: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+}
+
 
 def _cleanup_uploaded_file(saved_path: Path, song_dir: Path) -> None:
     """Remove a partially written upload file and its song directory if empty."""
@@ -86,6 +99,49 @@ def _cleanup_uploaded_file(saved_path: Path, song_dir: Path) -> None:
         song_dir.rmdir()
     except OSError:
         pass
+
+
+def _resolve_song_audio_path(cfg: Settings, song: dict[str, Any]) -> Path | None:
+    """Locate a song's local audio file via source_ref, normalized_wav asset, or source.*."""
+    source_ref_raw = song.get("source_ref")
+    if isinstance(source_ref_raw, str):
+        source_ref = source_ref_raw.strip()
+        if source_ref and not source_ref.lower().startswith(("http://", "https://")):
+            try:
+                ref_path = Path(source_ref)
+                if ref_path.is_file():
+                    return ref_path
+                if not ref_path.is_absolute():
+                    rel_candidate = cfg.data_dir / ref_path
+                    if rel_candidate.is_file():
+                        return rel_candidate
+            except OSError:
+                pass
+
+    song_id = str(song["id"])
+    wav_asset = get_asset(cfg.db_path, song_id, "normalized_wav")
+    if wav_asset is not None:
+        wav_path = Path(wav_asset["rel_path"])
+        if not wav_path.is_absolute():
+            wav_path = cfg.data_dir / wav_path
+        if wav_path.is_file():
+            return wav_path
+
+    song_dir = cfg.songs_dir / song_id
+    if song_dir.is_dir():
+        for candidate in sorted(song_dir.glob("source.*")):
+            if candidate.is_file():
+                return candidate
+
+    return None
+
+
+def _guess_audio_media_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _AUDIO_MIME_FALLBACKS:
+        return _AUDIO_MIME_FALLBACKS[ext]
+    guessed, _encoding = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
 
 
 def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
@@ -145,6 +201,8 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
 def _render_sheet_response(
     sheet: AlignedChordSheet,
     sheet_format: SheetFormat,
+    *,
+    audio_src: str | None = None,
 ) -> AlignedChordSheetResponse | PlainTextResponse | HTMLResponse:
     if sheet_format == "chordpro":
         return PlainTextResponse(
@@ -158,7 +216,7 @@ def _render_sheet_response(
         )
     if sheet_format == "html":
         return HTMLResponse(
-            render_html_sheet(sheet),
+            render_html_sheet(sheet, audio_src=audio_src),
             media_type="text/html; charset=utf-8",
         )
     return _sheet_to_response(sheet)
@@ -230,6 +288,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=f"Song '{song_id}' not found.",
             )
         return SongDetailResponse(**detail)
+
+    @api.get("/songs/{song_id}/audio", tags=["songs"])
+    def get_song_audio(song_id: str) -> FileResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        audio_path = _resolve_song_audio_path(cfg, song)
+        if audio_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Audio file is not available for song '{song_id}'.",
+            )
+
+        return FileResponse(
+            audio_path,
+            media_type=_guess_audio_media_type(audio_path),
+            filename=audio_path.name,
+        )
 
     @api.get("/songs/{song_id}/chords", response_model=SongChordsResponse, tags=["songs"])
     def get_song_chords(
@@ -346,7 +426,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(exc),
             ) from exc
-        return _render_sheet_response(sheet, payload.format)
+        return _render_sheet_response(
+            sheet,
+            payload.format,
+            audio_src=payload.audio_src if payload.format == "html" else None,
+        )
 
     @api.get("/songs/{song_id}/sheet", response_model=None, tags=["sheets"])
     def get_song_sheet(
@@ -420,7 +504,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             duration_sec=float(raw_duration) if raw_duration is not None else None,
             line_start_snap_sec=line_start_snap_sec,
         )
-        return _render_sheet_response(sheet, sheet_format)
+
+        audio_src: str | None = None
+        if sheet_format == "html" and _resolve_song_audio_path(cfg, song) is not None:
+            audio_src = f"/api/v1/songs/{song_id}/audio"
+
+        return _render_sheet_response(sheet, sheet_format, audio_src=audio_src)
 
     @api.post(
         "/songs/from-chordpro",
