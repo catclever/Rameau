@@ -23,6 +23,8 @@ from rameau.db import connect, init_db
 from rameau.engines import EngineNotInstalledError
 from rameau.engines.crepe_pitch import CrepePitchTracker
 from rameau.engines.key_align import KeyAligner, VocalAlignmentResult
+from rameau.engines.quantizer import segment_pitch_contour
+from rameau.engines.vocal_sep import MdxVocalSeparator
 from rameau.schemas import (
     AlignedChordSheetResponse,
     AlignSheetRequest,
@@ -34,6 +36,8 @@ from rameau.schemas import (
     ChordVoicingResponse,
     HealthResponse,
     InlineChordResponse,
+    JianpuExtractResponse,
+    JianpuNoteResponse,
     JobCreateResponse,
     JobResponse,
     JobStatus,
@@ -70,6 +74,7 @@ from rameau.services.chord_sheet import (
     render_text_sheet,
 )
 from rameau.services.chord_voicings import get_chord_voicings
+from rameau.services.jianpu import notes_to_jianpu, render_jianpu_text
 from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
 from rameau.services.music_search import (
     MusicSourceError,
@@ -83,6 +88,7 @@ from rameau.services.music_theory import (
     get_key_signature,
     key_prefers_flats,
     normalize_chord_label,
+    parse_key_name,
     transpose_chord,
     transpose_key,
 )
@@ -319,10 +325,13 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                     )
                     for ic in line.chords
                 ],
+                jianpu_text=line.jianpu_text,
             )
             for line in sheet.lines
         ],
         has_lyrics=sheet.has_lyrics,
+        jianpu_key_header=sheet.jianpu_key_header,
+        has_jianpu=sheet.has_jianpu,
     )
 
 
@@ -534,6 +543,116 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return _vocal_alignment_to_response(result)
         finally:
             await vocal_file.close()
+
+    @api.post("/melody/jianpu", response_model=JianpuExtractResponse, tags=["melody"])
+    async def extract_melody_jianpu(
+        audio_file: UploadFile = File(...),
+        key: str | None = Form(default=None),
+        separate_vocals: bool = Form(default=False),
+        grid_subdivision: int = Form(default=8, ge=4, le=16),
+        pitch_backend: PitchBackend = Form(default="auto"),
+    ) -> JianpuExtractResponse:
+        try:
+            cleaned_key = key.strip() if key and key.strip() else None
+            if cleaned_key is not None:
+                try:
+                    parse_key_name(cleaned_key)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=str(exc),
+                    ) from exc
+
+            with tempfile.TemporaryDirectory(prefix="rameau_melody_jianpu_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                src_path = await _save_temp_audio_upload(
+                    audio_file,
+                    tmp_root,
+                    "melody_input",
+                    max_bytes=MAX_UPLOAD_BYTES,
+                )
+
+                try:
+                    if separate_vocals:
+                        separator = MdxVocalSeparator(
+                            model_path=cfg.resolved_vocal_sep_model_path,
+                            device=cfg.openvino_device,
+                            intra_op_threads=cfg.onnx_intra_threads,
+                        )
+                        sep_res = separator.separate(
+                            src_path,
+                            tmp_root,
+                            save_instrumental=False,
+                        )
+                        target_audio = sep_res.vocals_path
+                    else:
+                        target_audio = src_path
+
+                    tracker = _build_pitch_tracker(cfg)
+                    contour, engine_name, _provider, _dur = tracker.extract_contour(
+                        target_audio,
+                        backend=pitch_backend,
+                    )
+                    quantized = segment_pitch_contour(
+                        contour,
+                        audio_path=target_audio,
+                        grid_subdivision=grid_subdivision,
+                    )
+                    if not quantized.notes:
+                        raise ValueError(
+                            "No voiced melody notes detected in the uploaded audio."
+                        )
+
+                    if cleaned_key is not None:
+                        resolved_key = cleaned_key
+                    else:
+                        try:
+                            align_res = KeyAligner().align_user_vocal(contour)
+                            resolved_key = align_res.target_key or "C Major"
+                        except ValueError:
+                            resolved_key = "C Major"
+
+                    score = notes_to_jianpu(
+                        quantized.notes,
+                        key=resolved_key,
+                        tempo_bpm=quantized.tempo_bpm,
+                    )
+                    rendered_text = render_jianpu_text(score)
+                except (ValueError, AudioProcessingError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=str(exc),
+                    ) from exc
+                except EngineNotInstalledError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=str(exc),
+                    ) from exc
+
+                return JianpuExtractResponse(
+                    key=score.key,
+                    jianpu_key_header=score.jianpu_key_header,
+                    tempo_bpm=score.tempo_bpm,
+                    time_signature=score.time_signature,
+                    note_count=len(score.notes),
+                    jianpu_text=rendered_text,
+                    notes=[
+                        JianpuNoteResponse(
+                            start_sec=note.start_sec,
+                            end_sec=note.end_sec,
+                            midi=note.midi,
+                            degree=note.degree,
+                            octave_shift=note.octave_shift,
+                            beats=note.beats,
+                            text_token=note.text_token,
+                        )
+                        for note in score.notes
+                    ],
+                    vocal_separated=separate_vocals,
+                    pitch_engine=engine_name,
+                )
+        finally:
+            await audio_file.close()
 
     @api.get("/songs", response_model=list[SongResponse], tags=["songs"])
     def get_songs(

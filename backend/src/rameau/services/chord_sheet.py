@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from rameau.engines.chordino import ChordSegment
+from rameau.engines.quantizer import NoteEvent
+from rameau.services.jianpu import (
+    JianpuNote,
+    format_line_jianpu,
+    notes_to_jianpu,
+    resolve_jianpu_tonic,
+)
 from rameau.services.music_theory import (
     CapoRecommendation,
     KeySignature,
@@ -33,6 +40,7 @@ _LRC_LEADING_TS_BLOCK_RE = re.compile(r"^(\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\])+
 _LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _INLINE_WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_JIANPU_TOKEN_RE = re.compile(r"^([#b]?)([1-7])('+|,+)?([._=])?$")
 
 _ZH_CREDIT_RE = re.compile(
     r"^(词|曲|作词|作曲|编曲|制作人|吉他|混音|母带|录音|演唱|原唱|词曲)\s*[:：]"
@@ -82,6 +90,7 @@ class SheetLine:
     end_sec: float
     text: str
     chords: list[InlineChord]
+    jianpu_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +109,8 @@ class AlignedChordSheet:
     credits: list[str]
     lines: list[SheetLine]
     has_lyrics: bool
+    jianpu_key_header: str | None = None
+    has_jianpu: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +381,7 @@ def _make_instrumental_line(
     chords: Sequence[_TimedChord],
     *,
     end_cap: float | None = None,
+    jianpu_notes: Sequence[JianpuNote] | None = None,
 ) -> SheetLine:
     start_sec = chords[0].start_sec
     raw_end = chords[-1].end_sec
@@ -384,6 +396,11 @@ def _make_instrumental_line(
         )
         for idx, c in enumerate(chords)
     ]
+    jianpu_text = (
+        format_line_jianpu(jianpu_notes, start_sec, end_sec)
+        if jianpu_notes is not None
+        else None
+    )
     return SheetLine(
         kind="instrumental",
         label=label,
@@ -391,7 +408,53 @@ def _make_instrumental_line(
         end_sec=round(end_sec, 3),
         text="",
         chords=inline,
+        jianpu_text=jianpu_text,
     )
+
+
+def _prepare_sheet_jianpu(
+    melody_notes: Sequence[NoteEvent | JianpuNote] | None,
+    *,
+    original_key: str | None,
+    target_key: str | None,
+    tempo_bpm: float | None,
+) -> tuple[list[JianpuNote] | None, str | None, bool]:
+    """Convert optional melody notes to Movable-Do Jianpu notes and transposed header."""
+    if not melody_notes:
+        return None, None, False
+
+    jianpu_notes: list[JianpuNote] = []
+    if isinstance(melody_notes[0], JianpuNote):
+        jianpu_notes = [n for n in melody_notes if isinstance(n, JianpuNote)]
+    else:
+        note_events = [n for n in melody_notes if isinstance(n, NoteEvent)]
+        if note_events:
+            resolved_tempo = tempo_bpm if tempo_bpm is not None else 100.0
+            score_key = original_key or "C Major"
+            try:
+                jscore = notes_to_jianpu(
+                    note_events,
+                    key=score_key,
+                    tempo_bpm=resolved_tempo,
+                )
+            except ValueError:
+                jscore = notes_to_jianpu(
+                    note_events,
+                    key="C Major",
+                    tempo_bpm=resolved_tempo,
+                )
+            jianpu_notes = jscore.notes
+
+    if not jianpu_notes:
+        return None, None, False
+
+    header_key = target_key or original_key or "C Major"
+    try:
+        _pc, jianpu_key_header, _flats = resolve_jianpu_tonic(header_key)
+    except ValueError:
+        jianpu_key_header = "1=C"
+
+    return jianpu_notes, jianpu_key_header, True
 
 
 def align_chords_and_lyrics(
@@ -406,6 +469,8 @@ def align_chords_and_lyrics(
     duration_sec: float | None = None,
     line_start_snap_sec: float = 0.12,
     min_chord_duration_sec: float = 0.15,
+    melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
+    tempo_bpm: float | None = None,
 ) -> AlignedChordSheet:
     """Align timestamped chord segments with optional LRC lyrics into a structured chord sheet."""
     if capo < 0:
@@ -458,6 +523,13 @@ def align_chords_and_lyrics(
     credits = [line.text for line in lrc_lines if line.is_metadata]
     sung_lines = [line for line in lrc_lines if not line.is_metadata]
 
+    jianpu_notes, jianpu_key_header, has_jianpu = _prepare_sheet_jianpu(
+        melody_notes,
+        original_key=clean_orig_key,
+        target_key=target_key,
+        tempo_bpm=tempo_bpm,
+    )
+
     if not sung_lines:
         non_n = [c for c in timed_chords if c.chord != "N"]
         chart_lines: list[SheetLine] = []
@@ -465,7 +537,13 @@ def align_chords_and_lyrics(
             chunk = non_n[idx : idx + 4]
             bar_start = idx + 1
             bar_end = idx + len(chunk)
-            chart_lines.append(_make_instrumental_line(f"Bars {bar_start}-{bar_end}", chunk))
+            chart_lines.append(
+                _make_instrumental_line(
+                    f"Bars {bar_start}-{bar_end}",
+                    chunk,
+                    jianpu_notes=jianpu_notes,
+                )
+            )
         return AlignedChordSheet(
             title=clean_title,
             artist=clean_artist,
@@ -479,6 +557,8 @@ def align_chords_and_lyrics(
             credits=credits,
             lines=chart_lines,
             has_lyrics=False,
+            jianpu_key_header=jianpu_key_header,
+            has_jianpu=has_jianpu,
         )
 
     sheet_lines: list[SheetLine] = []
@@ -489,7 +569,12 @@ def align_chords_and_lyrics(
     intro_chords = [c for c in timed_chords if c.chord != "N" and c.start_sec < intro_cutoff]
     if intro_chords:
         sheet_lines.append(
-            _make_instrumental_line("Intro", intro_chords, end_cap=first_sung_start)
+            _make_instrumental_line(
+                "Intro",
+                intro_chords,
+                end_cap=first_sung_start,
+                jianpu_notes=jianpu_notes,
+            )
         )
 
     final_sung_end = sung_lines[-1].end_sec
@@ -600,6 +685,11 @@ def align_chords_and_lyrics(
                 )
             )
 
+        line_jianpu = (
+            format_line_jianpu(jianpu_notes, t_start, t_end)
+            if jianpu_notes is not None
+            else None
+        )
         sheet_lines.append(
             SheetLine(
                 kind="lyric",
@@ -608,6 +698,7 @@ def align_chords_and_lyrics(
                 end_sec=round(t_end, 3),
                 text=text,
                 chords=inline_chords,
+                jianpu_text=line_jianpu,
             )
         )
 
@@ -624,7 +715,12 @@ def align_chords_and_lyrics(
                     consumed_indices.add(c_idx)
             if len(gap_chords) >= 2:
                 sheet_lines.append(
-                    _make_instrumental_line("Interlude", gap_chords, end_cap=gap_end)
+                    _make_instrumental_line(
+                        "Interlude",
+                        gap_chords,
+                        end_cap=gap_end,
+                        jianpu_notes=jianpu_notes,
+                    )
                 )
 
     # 4. Outro chords after the final sung line
@@ -636,7 +732,9 @@ def align_chords_and_lyrics(
         and chord.start_sec >= final_sung_end
     ]
     if outro_chords:
-        sheet_lines.append(_make_instrumental_line("Outro", outro_chords))
+        sheet_lines.append(
+            _make_instrumental_line("Outro", outro_chords, jianpu_notes=jianpu_notes)
+        )
 
     return AlignedChordSheet(
         title=clean_title,
@@ -651,6 +749,8 @@ def align_chords_and_lyrics(
         credits=credits,
         lines=sheet_lines,
         has_lyrics=True,
+        jianpu_key_header=jianpu_key_header,
+        has_jianpu=has_jianpu,
     )
 
 
@@ -734,6 +834,9 @@ def render_text_sheet(sheet: AlignedChordSheet) -> str:
             capo_line += f" (Play in {sheet.play_key})"
         out.append(capo_line)
 
+    if sheet.has_jianpu and sheet.jianpu_key_header:
+        out.append(f"Jianpu: {sheet.jianpu_key_header}")
+
     if sheet.lines:
         out.append("")
 
@@ -742,9 +845,13 @@ def render_text_sheet(sheet: AlignedChordSheet) -> str:
             prefix = f"[{line.label}] " if line.label else ""
             bars = " | ".join(ic.chord for ic in line.chords)
             out.append(f"{prefix}| {bars} |" if bars else prefix.rstrip())
+            if line.jianpu_text:
+                out.append(f"♪ {line.jianpu_text}")
             continue
 
         if not line.chords:
+            if line.jianpu_text:
+                out.append(f"♪ {line.jianpu_text}")
             out.append(line.text)
             continue
 
@@ -767,6 +874,8 @@ def render_text_sheet(sheet: AlignedChordSheet) -> str:
             current_col += _text_display_width(ic.chord)
 
         out.append("".join(chord_buf))
+        if line.jianpu_text:
+            out.append(f"♪ {line.jianpu_text}")
         out.append(text)
 
     return "\n".join(out)
@@ -844,6 +953,8 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
         ],
         "credits": list(sheet.credits),
         "has_lyrics": sheet.has_lyrics,
+        "jianpu_key_header": sheet.jianpu_key_header,
+        "has_jianpu": sheet.has_jianpu,
         "lines": [
             {
                 "kind": line.kind,
@@ -851,6 +962,7 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
                 "start_sec": line.start_sec,
                 "end_sec": line.end_sec,
                 "text": line.text,
+                "jianpu_text": line.jianpu_text,
                 "chords": [
                     {
                         "char_index": ic.char_index,
@@ -866,9 +978,85 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
     }
 
 
+def _format_jianpu_token_html(token: str) -> str:
+    """Format a single Jianpu token with octave dots and rhythm marks, HTML-escaped."""
+    if token == "-":
+        return '<span class="jp-dash">-</span>'
+
+    match = _JIANPU_TOKEN_RE.match(token)
+    if not match:
+        return f'<span class="jp-tok">{html.escape(token, quote=True)}</span>'
+
+    accidental, digit, oct_marks, rhythm = match.groups()
+    hi_dots = len(oct_marks) if oct_marks and oct_marks[0] == "'" else 0
+    lo_dots = len(oct_marks) if oct_marks and oct_marks[0] == "," else 0
+
+    note_classes = ["jp-note"]
+    if rhythm == "_":
+        note_classes.append("jp-eighth")
+    elif rhythm == "=":
+        note_classes.append("jp-sixteenth")
+
+    acc_html = (
+        f'<span class="jp-acc">{html.escape(accidental, quote=True)}</span>'
+        if accidental
+        else ""
+    )
+    hi_html = f'<span class="jp-dot-hi">{"·" * hi_dots}</span>' if hi_dots else ""
+    lo_html = f'<span class="jp-dot-lo">{"·" * lo_dots}</span>' if lo_dots else ""
+    aug_html = '<span class="jp-aug">.</span>' if rhythm == "." else ""
+    safe_tok = html.escape(token, quote=True)
+
+    return (
+        f'<span class="{" ".join(note_classes)}" title="{safe_tok}">'
+        f"{hi_html}"
+        f'<span class="jp-core">{acc_html}<span class="jp-num">{digit}</span>{aug_html}</span>'
+        f"{lo_html}"
+        "</span>"
+    )
+
+
+def _render_html_jianpu_row(jianpu_text: str) -> str:
+    """Render an HTML-escaped Jianpu melody row with octave dots and rhythm underlines."""
+    tokens = [_format_jianpu_token_html(tok) for tok in jianpu_text.split()]
+    return (
+        '<div class="jianpu-row">'
+        '<span class="jp-clef" aria-hidden="true">♪</span>'
+        f'<span class="jp-tokens">{" ".join(tokens)}</span>'
+        "</div>"
+    )
+
+
 def _render_html_lyric_line(line: SheetLine) -> str:
     attrs = f'data-start="{line.start_sec:.3f}" data-end="{line.end_sec:.3f}"'
     text = line.text
+
+    if line.jianpu_text:
+        ordered = sorted(line.chords, key=lambda item: item.char_index)
+        chord_badges: list[str] = []
+        for ic in ordered:
+            safe_chord = html.escape(ic.chord, quote=True)
+            safe_orig = html.escape(ic.original_chord, quote=True)
+            ts_label = _format_timestamp_mmss(ic.timestamp_sec)
+            tip = html.escape(f"{ic.original_chord} @ {ts_label}", quote=True)
+            chord_badges.append(
+                f'<span class="chord-badge" data-orig="{safe_orig}" '
+                f'data-ts="{ic.timestamp_sec:.3f}" title="{tip}">{safe_chord}</span>'
+            )
+        chords_row = (
+            f'<div class="lyric-chords-row">{"".join(chord_badges)}</div>'
+            if chord_badges
+            else ""
+        )
+        jianpu_row = _render_html_jianpu_row(line.jianpu_text)
+        safe_text = html.escape(text, quote=True)
+        return (
+            f'<div class="sheet-line lyric-line has-jianpu-line" {attrs}>'
+            f"{chords_row}{jianpu_row}"
+            f'<div class="lyric-text-row"><span class="lyric-text">{safe_text}</span></div>'
+            "</div>"
+        )
+
     if not line.chords:
         safe_text = html.escape(text, quote=True)
         return (
@@ -932,9 +1120,10 @@ def _render_html_instrumental_line(line: SheetLine) -> str:
             f'<span class="chord-badge inst-badge" data-orig="{safe_orig}" '
             f'data-ts="{ic.timestamp_sec:.3f}" title="{tip}">{safe_chord}</span>'
         )
+    jianpu_html = _render_html_jianpu_row(line.jianpu_text) if line.jianpu_text else ""
     return (
         f'<div class="sheet-line inst-line" {attrs}>'
-        f'{label_html}<div class="inst-chords">{"".join(badges)}</div></div>'
+        f'{label_html}<div class="inst-chords">{"".join(badges)}</div>{jianpu_html}</div>'
     )
 
 
@@ -1001,6 +1190,12 @@ h1 {
   border: 1px solid #DFC5C9;
   border-radius: 999px;
   padding: 4px 12px;
+}
+.meta-pill-jianpu {
+  background: #EAF4F2;
+  color: var(--teal);
+  border-color: #B7D6D0;
+  font-weight: 700;
 }
 .toolbar {
   position: sticky;
@@ -1265,6 +1460,82 @@ select.capo-select {
   white-space: pre-wrap;
   color: var(--ink);
 }
+.lyric-line.has-jianpu-line {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  row-gap: 4px;
+}
+.lyric-chords-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.lyric-text-row {
+  width: 100%;
+}
+.jianpu-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.94rem;
+  color: var(--teal);
+  line-height: 1.25;
+  padding: 2px 0;
+}
+.jp-clef {
+  font-weight: 700;
+  color: var(--teal);
+  user-select: none;
+}
+.jp-tokens {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 7px;
+}
+.jp-note {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+  line-height: 1.05;
+  font-weight: 700;
+  padding: 0 1px;
+}
+.jp-core {
+  display: inline-flex;
+  align-items: baseline;
+}
+.jp-acc {
+  font-size: 0.72em;
+  margin-right: 0.5px;
+}
+.jp-dot-hi, .jp-dot-lo {
+  font-size: 0.78em;
+  line-height: 0.55;
+  letter-spacing: -0.05em;
+  color: var(--teal);
+}
+.jp-eighth .jp-core {
+  border-bottom: 1.5px solid var(--teal);
+  padding-bottom: 1px;
+}
+.jp-sixteenth .jp-core {
+  border-bottom: 3px double var(--teal);
+  padding-bottom: 1px;
+}
+.jp-dash {
+  color: var(--muted);
+  font-weight: 600;
+}
+.hide-jianpu .jianpu-row {
+  display: none;
+}
 .inst-line {
   display: flex;
   flex-wrap: wrap;
@@ -1420,6 +1691,17 @@ _HTML_SCRIPT = r"""(function () {
   function prefersFlats(key) {
     const sig = getKeySig(key);
     return !!(sig && sig.type === "flat");
+  }
+
+  function jianpuKeyHeader(key) {
+    const p = parseKey(key);
+    if (!p) return "1=C";
+    if (p.mode === "minor") {
+      const relPc = mod12(p.pc + 3);
+      const relRoot = MAJ_KEYS[relPc].split(" ")[0];
+      return "1=" + relRoot + " (" + MIN_KEYS[p.pc] + ")";
+    }
+    return "1=" + MAJ_KEYS[p.pc].split(" ")[0];
   }
 
   function transposeChord(chord, semitones, useFlats) {
@@ -2006,6 +2288,9 @@ _HTML_SCRIPT = r"""(function () {
   const shiftEl = document.getElementById("shift-readout");
   const keyPill = document.getElementById("meta-key-pill");
   const playPill = document.getElementById("meta-play-pill");
+  const jianpuBadge = document.getElementById("jianpu-key-badge");
+  const jianpuChk = document.getElementById("chk-jianpu");
+  const sheetBodyEl = document.querySelector(".sheet-body");
   const capoSel = document.getElementById("capo-select");
   const instSel = document.getElementById("instrument-select");
   const copyBtn = document.getElementById("btn-copy-cpro");
@@ -2240,6 +2525,13 @@ _HTML_SCRIPT = r"""(function () {
         playPill.style.display = "none";
       }
     }
+    if (jianpuBadge) {
+      if (targetKey) {
+        jianpuBadge.textContent = jianpuKeyHeader(targetKey);
+      } else if (sheet.jianpu_key_header) {
+        jianpuBadge.textContent = sheet.jianpu_key_header;
+      }
+    }
 
     refreshCapoLabels(targetKey);
 
@@ -2367,6 +2659,13 @@ _HTML_SCRIPT = r"""(function () {
       renderVoicings();
     });
   }
+  if (jianpuChk && sheetBodyEl) {
+    const applyJianpuToggle = function () {
+      sheetBodyEl.classList.toggle("hide-jianpu", !jianpuChk.checked);
+    };
+    jianpuChk.addEventListener("change", applyJianpuToggle);
+    applyJianpuToggle();
+  }
   if (copyBtn) {
     copyBtn.addEventListener("click", function () {
       const text = buildChordPro();
@@ -2428,6 +2727,22 @@ def render_html_sheet(
     else:
         meta_pills.append(
             '<span class="meta-pill" id="meta-play-pill" style="display:none"></span>'
+        )
+
+    jianpu_toggle_html = ""
+    if sheet.has_jianpu:
+        safe_jp_header = html.escape(sheet.jianpu_key_header or "1=C", quote=True)
+        meta_pills.append(
+            f'<span class="meta-pill meta-pill-jianpu" '
+            f'id="jianpu-key-badge">{safe_jp_header}</span>'
+        )
+        jianpu_toggle_html = (
+            '    <div class="tool-group">\n'
+            '      <label class="autoscroll-toggle">\n'
+            '        <input type="checkbox" id="chk-jianpu" checked>\n'
+            "        <span>Jianpu</span>\n"
+            "      </label>\n"
+            "    </div>\n"
         )
 
     rec_by_capo = {rec.capo: rec for rec in sheet.capo_recommendations}
@@ -2519,6 +2834,7 @@ def render_html_sheet(
         '        <option value="none">Hide</option>\n'
         "      </select>\n"
         "    </div>\n"
+        f"{jianpu_toggle_html}"
         '    <div class="toolbar-spacer"></div>\n'
         '    <div class="tool-group">\n'
         '      <button type="button" class="btn" id="btn-copy-cpro">Copy ChordPro</button>\n'

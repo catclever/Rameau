@@ -240,6 +240,7 @@ class SheetLineResponse(BaseModel):
     end_sec: float
     text: str
     chords: list[InlineChordResponse] = Field(default_factory=list)
+    jianpu_text: str | None = None
 
 
 class AlignedChordSheetResponse(BaseModel):
@@ -257,6 +258,34 @@ class AlignedChordSheetResponse(BaseModel):
     credits: list[str] = Field(default_factory=list)
     lines: list[SheetLineResponse] = Field(default_factory=list)
     has_lyrics: bool = False
+    jianpu_key_header: str | None = None
+    has_jianpu: bool = False
+
+
+class JianpuNoteResponse(BaseModel):
+    """Single quantized melody note in Movable-Do Jianpu notation."""
+
+    start_sec: float
+    end_sec: float
+    midi: int
+    degree: str
+    octave_shift: int
+    beats: float
+    text_token: str
+
+
+class JianpuExtractResponse(BaseModel):
+    """Response payload for POST /api/v1/melody/jianpu."""
+
+    key: str
+    jianpu_key_header: str
+    tempo_bpm: float
+    time_signature: str
+    note_count: int
+    jianpu_text: str
+    notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    vocal_separated: bool = False
+    pitch_engine: str
 
 
 class FretboardVoicingResponse(BaseModel):

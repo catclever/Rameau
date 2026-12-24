@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     db_path: Path = Path("../data/rameau.db")
     models_dir: Path = Path("../models")
     crepe_model_path: Path | None = None
+    vocal_sep_model_path: Path | None = None
     openvino_device: str = "GPU"
     onnx_intra_threads: int = Field(default=4, gt=0)
     worker_poll_interval: float = Field(default=1.0, gt=0.0)
@@ -52,6 +53,15 @@ class Settings(BaseSettings):
             self.crepe_model_path
             if self.crepe_model_path is not None
             else (self.models_dir / "crepe-tiny.onnx")
+        )
+
+    @property
+    def resolved_vocal_sep_model_path(self) -> Path:
+        """Resolved MDX ONNX model path, defaulting to `<models_dir>/Kim_Vocal_2.onnx`."""
+        return (
+            self.vocal_sep_model_path
+            if self.vocal_sep_model_path is not None
+            else (self.models_dir / "Kim_Vocal_2.onnx")
         )
 
     def ensure_dirs(self) -> None:
