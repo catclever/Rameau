@@ -34,8 +34,11 @@ from rameau.schemas import (
     ChordProCreateRequest,
     ChordSegmentResponse,
     ChordVoicingResponse,
+    ContourPointResponse,
     HealthResponse,
     InlineChordResponse,
+    IntonationHighlightResponse,
+    IntonationReportResponse,
     JianpuExtractResponse,
     JianpuNoteResponse,
     JobCreateResponse,
@@ -47,6 +50,7 @@ from rameau.schemas import (
     MusicDownloadRequest,
     MusicDownloadResponse,
     MusicLyricResponse,
+    NoteIntonationResponse,
     PitchBackend,
     ResolvedTrackUrlResponse,
     SearchSource,
@@ -92,6 +96,7 @@ from rameau.services.music_theory import (
     transpose_chord,
     transpose_key,
 )
+from rameau.services.pitch_accuracy import IntonationReport, analyze_intonation_audio
 from rameau.services.songs import (
     create_audio_song,
     create_chordpro_song,
@@ -232,6 +237,85 @@ def _vocal_alignment_to_response(result: VocalAlignmentResult) -> VocalAlignment
             for cand in result.candidate_keys
         ],
         pitch_engine=result.pitch_engine,
+    )
+
+
+def _intonation_report_to_response(report: IntonationReport) -> IntonationReportResponse:
+    """Convert an IntonationReport dataclass into its Pydantic response schema."""
+    return IntonationReportResponse(
+        mode=report.mode,
+        key=report.key,
+        jianpu_key_header=report.jianpu_key_header,
+        overall_score=report.overall_score,
+        in_tune_ratio=report.in_tune_ratio,
+        scale_adherence_ratio=report.scale_adherence_ratio,
+        mean_abs_cents_error=report.mean_abs_cents_error,
+        median_stability_cents=report.median_stability_cents,
+        tuning_offset_cents=report.tuning_offset_cents,
+        tuning_compensated=report.tuning_compensated,
+        pitch_tendency=report.pitch_tendency,
+        vocal_range=VocalRangeResponse(
+            min_midi=report.vocal_range.min_midi,
+            max_midi=report.vocal_range.max_midi,
+            median_midi=report.vocal_range.median_midi,
+            min_note=report.vocal_range.min_note,
+            max_note=report.vocal_range.max_note,
+            median_note=report.vocal_range.median_note,
+            voiced_duration_sec=report.vocal_range.voiced_duration_sec,
+        ),
+        semitone_shift=report.semitone_shift,
+        octave_offset=report.octave_offset,
+        matched_segment=(
+            MatchedSegmentResponse(
+                start_sec=report.matched_segment.start_sec,
+                end_sec=report.matched_segment.end_sec,
+                distance=report.matched_segment.distance,
+            )
+            if report.matched_segment is not None
+            else None
+        ),
+        note_count=report.note_count,
+        notes=[
+            NoteIntonationResponse(
+                start_sec=item.start_sec,
+                end_sec=item.end_sec,
+                sung_midi=item.sung_midi,
+                sung_note=item.sung_note,
+                expected_midi=item.expected_midi,
+                expected_note=item.expected_note,
+                jianpu_degree=item.jianpu_degree,
+                cents_error=item.cents_error,
+                raw_cents_error=item.raw_cents_error,
+                stability_cents=item.stability_cents,
+                in_scale=item.in_scale,
+                status=item.status,
+            )
+            for item in report.notes
+        ],
+        highlights=[
+            IntonationHighlightResponse(
+                start_sec=hl.start_sec,
+                end_sec=hl.end_sec,
+                sung_note=hl.sung_note,
+                expected_note=hl.expected_note,
+                jianpu_degree=hl.jianpu_degree,
+                cents_error=hl.cents_error,
+                status=hl.status,
+                message=hl.message,
+            )
+            for hl in report.highlights
+        ],
+        summary=report.summary,
+        contour_points=[
+            ContourPointResponse(
+                time_sec=pt.time_sec,
+                sung_midi=pt.sung_midi,
+                expected_midi=pt.expected_midi,
+                cents_error=pt.cents_error,
+            )
+            for pt in report.contour_points
+        ],
+        pitch_engine=report.pitch_engine,
     )
 
 
@@ -541,6 +625,136 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         detail=str(exc),
                     ) from exc
                 return _vocal_alignment_to_response(result)
+        finally:
+            await vocal_file.close()
+
+    @api.post(
+        "/analyze/intonation",
+        response_model=IntonationReportResponse,
+        tags=["alignment"],
+    )
+    async def analyze_intonation_standalone(
+        vocal_file: UploadFile = File(...),
+        reference_file: UploadFile | None = File(default=None),
+        key: str | None = Form(default=None),
+        original_key: str | None = Form(default=None),
+        compensate_tuning: bool | None = Form(default=None),
+        include_contour: bool = Form(default=True),
+        pitch_backend: PitchBackend = Form(default="auto"),
+    ) -> IntonationReportResponse:
+        try:
+            with tempfile.TemporaryDirectory(prefix="rameau_intonation_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                vocal_path = await _save_temp_audio_upload(vocal_file, tmp_root, "user_vocal")
+                ref_path: Path | None = None
+                if reference_file is not None:
+                    ref_path = await _save_temp_audio_upload(
+                        reference_file,
+                        tmp_root,
+                        "reference_audio",
+                    )
+
+                tracker = _build_pitch_tracker(cfg)
+                try:
+                    report = analyze_intonation_audio(
+                        vocal_path,
+                        tracker=tracker,
+                        key=key,
+                        orig_audio_path=ref_path,
+                        original_key=original_key,
+                        compensate_tuning=compensate_tuning,
+                        include_contour=include_contour,
+                        backend=pitch_backend,
+                    )
+                except (ValueError, AudioProcessingError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(exc),
+                    ) from exc
+                except EngineNotInstalledError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=str(exc),
+                    ) from exc
+                return _intonation_report_to_response(report)
+        finally:
+            await vocal_file.close()
+            if reference_file is not None:
+                await reference_file.close()
+
+    @api.post(
+        "/songs/{song_id}/analyze-intonation",
+        response_model=IntonationReportResponse,
+        tags=["alignment"],
+    )
+    async def analyze_song_intonation(
+        song_id: str,
+        vocal_file: UploadFile = File(...),
+        key: str | None = Form(default=None),
+        original_key: str | None = Form(default=None),
+        compensate_tuning: bool | None = Form(default=None),
+        include_contour: bool = Form(default=True),
+        use_song_audio: bool = Form(default=True),
+        pitch_backend: PitchBackend = Form(default="auto"),
+    ) -> IntonationReportResponse:
+        try:
+            song = get_song_detail(cfg.db_path, song_id)
+            if song is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Song '{song_id}' not found.",
+                )
+
+            cleaned_req_key = (
+                original_key.strip() if original_key and original_key.strip() else None
+            )
+            song_key_raw = song.get("original_key")
+            song_key = str(song_key_raw).strip() if song_key_raw else None
+            effective_orig_key = cleaned_req_key or song_key
+
+            orig_pitch_npy: Path | None = None
+            pitch_asset = get_asset(cfg.db_path, song_id, "vocal_pitch_npy")
+            if pitch_asset is not None:
+                candidate_npy = Path(pitch_asset["rel_path"])
+                if not candidate_npy.is_absolute():
+                    candidate_npy = cfg.data_dir / candidate_npy
+                if candidate_npy.is_file():
+                    orig_pitch_npy = candidate_npy
+
+            orig_audio_path: Path | None = None
+            if orig_pitch_npy is None and use_song_audio:
+                orig_audio_path = _resolve_song_audio_path(cfg, song)
+
+            with tempfile.TemporaryDirectory(prefix="rameau_song_intonation_") as tmp_dir:
+                vocal_path = await _save_temp_audio_upload(
+                    vocal_file,
+                    Path(tmp_dir),
+                    "user_vocal",
+                )
+                tracker = _build_pitch_tracker(cfg)
+                try:
+                    report = analyze_intonation_audio(
+                        vocal_path,
+                        tracker=tracker,
+                        key=key,
+                        orig_pitch_npy=orig_pitch_npy,
+                        orig_audio_path=orig_audio_path,
+                        original_key=effective_orig_key,
+                        compensate_tuning=compensate_tuning,
+                        include_contour=include_contour,
+                        backend=pitch_backend,
+                    )
+                except (ValueError, AudioProcessingError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(exc),
+                    ) from exc
+                except EngineNotInstalledError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=str(exc),
+                    ) from exc
+                return _intonation_report_to_response(report)
         finally:
             await vocal_file.close()
 

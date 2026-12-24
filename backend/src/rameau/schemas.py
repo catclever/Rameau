@@ -14,6 +14,16 @@ SheetFormat = Literal["json", "chordpro", "text", "html"]
 VoicingInstrument = Literal["guitar", "ukulele", "piano", "all"]
 PitchBackend = Literal["auto", "crepe_onnx", "pyin"]
 VocalAlignmentMode = Literal["dtw", "chroma_fallback"]
+IntonationMode = Literal["reference_dtw", "key_scale"]
+NoteIntonationStatus = Literal[
+    "in_tune",
+    "slightly_sharp",
+    "slightly_flat",
+    "sharp",
+    "flat",
+    "wrong_note",
+]
+PitchTendency = Literal["balanced", "tends_sharp", "tends_flat"]
 
 
 class HealthResponse(BaseModel):
@@ -160,6 +170,71 @@ class VocalAlignmentResponse(BaseModel):
     vocal_range: VocalRangeResponse
     matched_segment: MatchedSegmentResponse | None = None
     candidate_keys: list[CandidateKeyResponse] = Field(default_factory=list)
+    pitch_engine: str | None = None
+
+
+class NoteIntonationResponse(BaseModel):
+    """Per-note intonation measurement and classification."""
+
+    start_sec: float
+    end_sec: float
+    sung_midi: float
+    sung_note: str
+    expected_midi: int
+    expected_note: str
+    jianpu_degree: str
+    cents_error: float
+    raw_cents_error: float
+    stability_cents: float
+    in_scale: bool
+    status: NoteIntonationStatus
+
+
+class IntonationHighlightResponse(BaseModel):
+    """Coaching highlight for one of the largest non-in-tune note deviations."""
+
+    start_sec: float
+    end_sec: float
+    sung_note: str
+    expected_note: str
+    jianpu_degree: str
+    cents_error: float
+    status: NoteIntonationStatus
+    message: str
+
+
+class ContourPointResponse(BaseModel):
+    """Downsampled voiced contour point for frontend pitch-curve plotting."""
+
+    time_sec: float
+    sung_midi: float
+    expected_midi: float | None = None
+    cents_error: float | None = None
+
+
+class IntonationReportResponse(BaseModel):
+    """Response payload for vocal intonation analysis endpoints."""
+
+    mode: IntonationMode
+    key: str
+    jianpu_key_header: str
+    overall_score: float
+    in_tune_ratio: float
+    scale_adherence_ratio: float
+    mean_abs_cents_error: float
+    median_stability_cents: float
+    tuning_offset_cents: float
+    tuning_compensated: bool
+    pitch_tendency: PitchTendency
+    vocal_range: VocalRangeResponse
+    semitone_shift: int | None = None
+    octave_offset: int = 0
+    matched_segment: MatchedSegmentResponse | None = None
+    note_count: int
+    notes: list[NoteIntonationResponse] = Field(default_factory=list)
+    highlights: list[IntonationHighlightResponse] = Field(default_factory=list)
+    summary: str
+    contour_points: list[ContourPointResponse] = Field(default_factory=list)
     pitch_engine: str | None = None
 
 

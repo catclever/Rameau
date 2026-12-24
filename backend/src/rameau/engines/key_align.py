@@ -45,6 +45,8 @@ _MEDIAN_FILTER_WINDOW = 5
 _CHROMA_SIGMA_SEMITONES = 0.25
 _DTW_TARGET_HOP_SEC = 0.05
 _DTW_MAX_INTERVAL_SEMITONES = 12.0
+_DTW_SUBSEQ_LENGTH_RATIO = 1.15
+_DTW_OFF_DIAG_PENALTY = 0.1
 _DTW_CONFIDENCE_DECAY = 0.35
 _DTW_IQR_WEIGHT = 0.5
 _TOP_CANDIDATE_KEYS = 3
@@ -403,11 +405,33 @@ class KeyAligner:
                     _DTW_MAX_INTERVAL_SEMITONES,
                 )
 
-                use_subseq = int(orig_diff.size) >= int(user_diff.size)
+                # Bug fix (vocal_intonation_analysis_013):
+                # (1) Problem: On equal- or near-equal-length contours containing a wrong
+                #     note, running `subseq=True` with zero off-diagonal penalty allowed a
+                #     shifted interior slice (stretching a short note across a monotone
+                #     wrong-note span) to tie on L1 interval cost with the true full-length
+                #     alignment; `argmin` then selected the earlier shifted slice and
+                #     returned a biased semitone shift (e.g. -2 / Bb Major instead of 0).
+                # (2) Solution: Only enable subsequence DTW when `orig_diff` is genuinely
+                #     longer than `user_diff` (> 1.15x), and apply a mild additive penalty
+                #     (`_DTW_OFF_DIAG_PENALTY = 0.1`) to off-diagonal steps so diagonal
+                #     alignments strictly beat plateau-stretching ties even in subseq mode.
+                # (3) Caveats: Keep `_DTW_OFF_DIAG_PENALTY` small (<= 0.15) so genuine
+                #     1-2 semitone note transitions under moderate tempo stretch still align;
+                #     `mean_step_dist` stays computed from raw interval differences so
+                #     confidence calibration is unaffected.
+                use_subseq = int(orig_diff.size) > int(user_diff.size) * _DTW_SUBSEQ_LENGTH_RATIO
+                step_sizes = np.array([[1, 1], [0, 1], [1, 0]], dtype=np.int64)
+                weights_add = np.array(
+                    [0.0, _DTW_OFF_DIAG_PENALTY, _DTW_OFF_DIAG_PENALTY],
+                    dtype=np.float64,
+                )
                 _cost, wp = librosa.sequence.dtw(
                     X=user_diff[None, :],
                     Y=orig_diff[None, :],
                     metric="euclidean",
+                    step_sizes_sigma=step_sizes,
+                    weights_add=weights_add,
                     subseq=use_subseq,
                 )
 
