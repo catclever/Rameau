@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -165,7 +166,14 @@ def _run_vocals_and_melody_pipeline(
         device=cfg.openvino_device,
         intra_op_threads=cfg.onnx_intra_threads,
     )
-    sep_res = separator.separate(audio_path, song_dir, save_instrumental=True)
+    try:
+        sep_res = separator.separate(audio_path, song_dir, save_instrumental=True)
+    finally:
+        close_fn = getattr(separator, "close", None)
+        if callable(close_fn):
+            close_fn()
+        del separator
+        gc.collect()
     vocals_rel = _relative_to_data_dir(
         sep_res.vocals_path,
         cfg.data_dir,

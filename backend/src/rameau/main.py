@@ -807,11 +807,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             device=cfg.openvino_device,
                             intra_op_threads=cfg.onnx_intra_threads,
                         )
-                        sep_res = separator.separate(
-                            src_path,
-                            tmp_root,
-                            save_instrumental=False,
-                        )
+                        try:
+                            sep_res = separator.separate(
+                                src_path,
+                                tmp_root,
+                                save_instrumental=False,
+                            )
+                        finally:
+                            close_fn = getattr(separator, "close", None)
+                            if callable(close_fn):
+                                close_fn()
                         target_audio = sep_res.vocals_path
                     else:
                         target_audio = src_path

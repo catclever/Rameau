@@ -1,0 +1,59 @@
+services:
+  rameau-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rameau:local
+    container_name: rameau-api
+    restart: unless-stopped
+    ports:
+      - "${RAMEAU_PORT:-9517}:8000"
+    environment:
+      RAMEAU_HOST: "0.0.0.0"
+      RAMEAU_PORT: "8000"
+      RAMEAU_DATA_DIR: "/app/data"
+      RAMEAU_DB_PATH: "/app/data/rameau.db"
+      RAMEAU_MODELS_DIR: "/app/models"
+      RAMEAU_FRONTEND_DIST_DIR: "/app/frontend/dist"
+      RAMEAU_OPENVINO_DEVICE: "${RAMEAU_OPENVINO_DEVICE:-CPU}"
+      RAMEAU_ONNX_INTRA_THREADS: "${RAMEAU_ONNX_INTRA_THREADS:-4}"
+      RAMEAU_LX_MUSIC_API_URL: "${RAMEAU_LX_MUSIC_API_URL:-http://127.0.0.1:9510}"
+      RAMEAU_QQ_MUSIC_API_URL: "${RAMEAU_QQ_MUSIC_API_URL:-http://127.0.0.1:9502}"
+      RAMEAU_NETEASE_API_URL: "${RAMEAU_NETEASE_API_URL:-http://127.0.0.1:9501}"
+      RAMEAU_LX_DEFAULT_QUALITY: "${RAMEAU_LX_DEFAULT_QUALITY:-320k}"
+      RAMEAU_CORS_ORIGINS: '${RAMEAU_CORS_ORIGINS:-["http://localhost:8000","http://127.0.0.1:8000"]}'
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  rameau-worker:
+    image: rameau:local
+    container_name: rameau-worker
+    restart: unless-stopped
+    command: ["rameau-worker"]
+    depends_on:
+      rameau-api:
+        condition: service_healthy
+    environment:
+      RAMEAU_DATA_DIR: "/app/data"
+      RAMEAU_DB_PATH: "/app/data/rameau.db"
+      RAMEAU_MODELS_DIR: "/app/models"
+      RAMEAU_OPENVINO_DEVICE: "${RAMEAU_OPENVINO_DEVICE:-CPU}"
+      RAMEAU_ONNX_INTRA_THREADS: "${RAMEAU_ONNX_INTRA_THREADS:-4}"
+      RAMEAU_WORKER_POLL_INTERVAL: "${RAMEAU_WORKER_POLL_INTERVAL:-1.0}"
+      RAMEAU_JOB_LEASE_SECONDS: "${RAMEAU_JOB_LEASE_SECONDS:-300}"
+      RAMEAU_LX_MUSIC_API_URL: "${RAMEAU_LX_MUSIC_API_URL:-http://127.0.0.1:9510}"
+      RAMEAU_QQ_MUSIC_API_URL: "${RAMEAU_QQ_MUSIC_API_URL:-http://127.0.0.1:9502}"
+      RAMEAU_NETEASE_API_URL: "${RAMEAU_NETEASE_API_URL:-http://127.0.0.1:9501}"
+      RAMEAU_LX_DEFAULT_QUALITY: "${RAMEAU_LX_DEFAULT_QUALITY:-320k}"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models:ro
+    mem_limit: 2g
