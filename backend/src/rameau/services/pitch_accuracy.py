@@ -614,10 +614,11 @@ def analyze_intonation_from_contour(
         raise ValueError("No sustained vocal notes detected for intonation analysis.")
 
     user_times, user_midi = _extract_voiced_midi(user_arr)
-    effective_compensate = True if compensate_tuning is None else bool(compensate_tuning)
-
     use_dtw = orig_arr is not None and align_res.mode == "dtw"
     mode: IntonationMode = "reference_dtw" if use_dtw else "key_scale"
+    effective_compensate = (
+        (mode == "reference_dtw") if compensate_tuning is None else bool(compensate_tuning)
+    )
 
     raw_resolved_key = cleaned_key or align_res.target_key or "C Major"
     resolved_pc, resolved_mode = parse_key_name(raw_resolved_key)

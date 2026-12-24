@@ -175,6 +175,7 @@ def test_in_tune_c_major_melody() -> None:
     )
     report = analyze_intonation_from_contour(contour, key="C Major")
     assert report.mode == "key_scale"
+    assert report.tuning_compensated is False
     assert report.key == "C Major"
     assert report.jianpu_key_header == "1=C"
     assert report.overall_score >= 90.0
@@ -231,6 +232,7 @@ def test_deliberate_sharp_and_flat_notes_flagged() -> None:
 
     report = analyze_intonation_from_contour(contour, key="C Major")
     assert report.mode == "key_scale"
+    assert report.tuning_compensated is False
     highlight_statuses = {item.status for item in report.highlights}
     assert "slightly_sharp" in highlight_statuses
     assert "flat" in highlight_statuses
