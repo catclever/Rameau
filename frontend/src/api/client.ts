@@ -319,6 +319,13 @@ export async function getChordVoicing(
   return promise;
 }
 
+function resolveUploadFilename(file: File | Blob, fallback: string): string {
+  if (file instanceof File && file.name.trim()) {
+    return file.name.trim();
+  }
+  return fallback;
+}
+
 export async function alignVocalStandalone(params: {
   vocal_file: File | Blob;
   reference_file?: File | Blob;
@@ -326,9 +333,17 @@ export async function alignVocalStandalone(params: {
   pitch_backend?: PitchBackend;
 }): Promise<VocalAlignmentResponse> {
   const form = new FormData();
-  form.append("vocal_file", params.vocal_file, "user_vocal.webm");
+  form.append(
+    "vocal_file",
+    params.vocal_file,
+    resolveUploadFilename(params.vocal_file, "user_vocal.wav"),
+  );
   if (params.reference_file) {
-    form.append("reference_file", params.reference_file, "reference_audio.webm");
+    form.append(
+      "reference_file",
+      params.reference_file,
+      resolveUploadFilename(params.reference_file, "reference_audio.wav"),
+    );
   }
   if (params.original_key) {
     form.append("original_key", params.original_key);
@@ -350,7 +365,11 @@ export async function alignSongVocal(
   },
 ): Promise<VocalAlignmentResponse> {
   const form = new FormData();
-  form.append("vocal_file", params.vocal_file, "user_vocal.webm");
+  form.append(
+    "vocal_file",
+    params.vocal_file,
+    resolveUploadFilename(params.vocal_file, "user_vocal.wav"),
+  );
   if (params.original_key) {
     form.append("original_key", params.original_key);
   }
@@ -375,9 +394,17 @@ export async function analyzeIntonationStandalone(params: {
   pitch_backend?: PitchBackend;
 }): Promise<IntonationReportResponse> {
   const form = new FormData();
-  form.append("vocal_file", params.vocal_file, "user_vocal.webm");
+  form.append(
+    "vocal_file",
+    params.vocal_file,
+    resolveUploadFilename(params.vocal_file, "user_vocal.wav"),
+  );
   if (params.reference_file) {
-    form.append("reference_file", params.reference_file, "reference_audio.webm");
+    form.append(
+      "reference_file",
+      params.reference_file,
+      resolveUploadFilename(params.reference_file, "reference_audio.wav"),
+    );
   }
   if (params.key) form.append("key", params.key);
   if (params.original_key) form.append("original_key", params.original_key);
@@ -405,7 +432,11 @@ export async function analyzeSongIntonation(
   },
 ): Promise<IntonationReportResponse> {
   const form = new FormData();
-  form.append("vocal_file", params.vocal_file, "user_vocal.webm");
+  form.append(
+    "vocal_file",
+    params.vocal_file,
+    resolveUploadFilename(params.vocal_file, "user_vocal.wav"),
+  );
   if (params.key) form.append("key", params.key);
   if (params.original_key) form.append("original_key", params.original_key);
   if (params.compensate_tuning !== undefined) {

@@ -1,6 +1,8 @@
 import type {
   AssetResponse,
+  IntonationReportResponse,
   KeySignatureResponse,
+  NoteIntonationStatus,
   SongDetailResponse,
 } from "../api/types";
 
@@ -163,4 +165,153 @@ export function sanitizeSvgMarkup(rawSvg: string | null | undefined): string | n
   return trimmed
     .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
     .replace(/\son\w+=(?:"[^"]*"|'[^']*')/gi, "");
+}
+
+export const ALL_24_KEYS: readonly string[] = [
+  ...CANONICAL_MAJOR_KEYS,
+  ...CANONICAL_MINOR_KEYS,
+];
+
+const NOTE_NAMES_SHARP = [
+  "C",
+  "C#",
+  "D",
+  "D#",
+  "E",
+  "F",
+  "F#",
+  "G",
+  "G#",
+  "A",
+  "A#",
+  "B",
+] as const;
+
+const NOTE_NAMES_FLAT = [
+  "C",
+  "Db",
+  "D",
+  "Eb",
+  "E",
+  "F",
+  "Gb",
+  "G",
+  "Ab",
+  "A",
+  "Bb",
+  "B",
+] as const;
+
+export function midiToNoteName(
+  midi: number | null | undefined,
+  preferFlats = false,
+): string {
+  if (midi === null || midi === undefined || !Number.isFinite(midi)) {
+    return "—";
+  }
+  const rounded = Math.round(midi);
+  const pc = ((rounded % 12) + 12) % 12;
+  const octave = Math.floor(rounded / 12) - 1;
+  const table = preferFlats ? NOTE_NAMES_FLAT : NOTE_NAMES_SHARP;
+  return `${table[pc]}${octave}`;
+}
+
+export function keyPrefersFlats(keyStr: string | null | undefined): boolean {
+  const parsed = parseKeyParts(keyStr);
+  if (!parsed) return false;
+  const flatTonics = new Set(["F", "Bb", "Eb", "Ab", "Db", "Gb", "Cb"]);
+  if (parsed.mode === "major") {
+    return flatTonics.has(parsed.tonic);
+  }
+  const minorFlatTonics = new Set(["D", "G", "C", "F", "Bb", "Eb", "Ab"]);
+  return minorFlatTonics.has(parsed.tonic);
+}
+
+export function resolveMovableDoForKey(keyStr: string | null | undefined): {
+  doPc: number;
+  preferFlats: boolean;
+} {
+  const parsed = parseKeyParts(keyStr);
+  if (!parsed) {
+    return { doPc: 0, preferFlats: false };
+  }
+  const doPc = parsed.mode === "major" ? parsed.pc : (parsed.pc + 3) % 12;
+  return {
+    doPc,
+    preferFlats: keyPrefersFlats(keyStr),
+  };
+}
+
+const MAJOR_SCALE_DEGREE_BY_SEMITONE: Record<number, string> = {
+  0: "1",
+  2: "2",
+  4: "3",
+  5: "4",
+  7: "5",
+  9: "6",
+  11: "7",
+};
+
+export function getMovableDoDegreeForMidi(
+  midi: number,
+  baseTonicMidi: number,
+): { degree: string; octaveShift: number } | null {
+  const rel = Math.round(midi) - baseTonicMidi;
+  const octaveShift = Math.floor(rel / 12);
+  const semitone = ((rel % 12) + 12) % 12;
+  const degree = MAJOR_SCALE_DEGREE_BY_SEMITONE[semitone];
+  if (!degree) return null;
+  return { degree, octaveShift };
+}
+
+export function classifyCentsWithTolerance(
+  centsError: number,
+  toleranceCents: number,
+): NoteIntonationStatus {
+  const absErr = Math.abs(centsError);
+  if (absErr <= toleranceCents) {
+    return "in_tune";
+  }
+  const moderateCutoff = Math.max(50, toleranceCents + 15);
+  if (absErr <= moderateCutoff) {
+    return centsError > 0 ? "slightly_sharp" : "slightly_flat";
+  }
+  if (absErr < 150) {
+    return centsError > 0 ? "sharp" : "flat";
+  }
+  return "wrong_note";
+}
+
+export function formatIntonationStatusLabel(status: NoteIntonationStatus): string {
+  switch (status) {
+    case "in_tune":
+      return "音准";
+    case "slightly_sharp":
+      return "略偏高";
+    case "slightly_flat":
+      return "略偏低";
+    case "sharp":
+      return "偏高";
+    case "flat":
+      return "偏低";
+    case "wrong_note":
+      return "错音/跑偏";
+  }
+}
+
+export function recomputeReportTolerance(
+  report: IntonationReportResponse,
+  toleranceCents: number,
+): {
+  inTuneCount: number;
+  inTuneRatio: number;
+  noteStatuses: NoteIntonationStatus[];
+} {
+  const noteStatuses = report.notes.map((note) =>
+    classifyCentsWithTolerance(note.cents_error, toleranceCents),
+  );
+  const inTuneCount = noteStatuses.filter((s) => s === "in_tune").length;
+  const inTuneRatio =
+    noteStatuses.length > 0 ? inTuneCount / noteStatuses.length : 0;
+  return { inTuneCount, inTuneRatio, noteStatuses };
 }

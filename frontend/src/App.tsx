@@ -20,7 +20,10 @@ import { BottomPlayer } from "./components/BottomPlayer";
 import { ChordSheetView } from "./components/ChordSheetView";
 import type { VoicingTab } from "./components/ChordVoicingPopover";
 import { CurrentChordBar } from "./components/CurrentChordBar";
-import { IntonationStudio } from "./components/IntonationStudio";
+import {
+  IntonationStudio,
+  type IntonationSubTab,
+} from "./components/IntonationStudio";
 import { KeyBusBar, type WorkbenchView } from "./components/KeyBusBar";
 import { Sidebar } from "./components/Sidebar";
 import { formatJobStageLabel } from "./utils/musicTheory";
@@ -39,6 +42,9 @@ export function App() {
   const [sheetRefreshNonce, setSheetRefreshNonce] = useState(0);
 
   const [activeView, setActiveView] = useState<WorkbenchView>("sheet");
+  const [intonationSubTab, setIntonationSubTab] =
+    useState<IntonationSubTab>("intonation");
+  const [intonationSubTabNonce, setIntonationSubTabNonce] = useState(0);
   const [semitoneShift, setSemitoneShift] = useState(0);
   const [capo, setCapo] = useState(0);
   const [preferredInstrument, setPreferredInstrument] =
@@ -345,12 +351,22 @@ export function App() {
             songDetail={songDetail}
             sheet={sheet}
             activeView={activeView}
-            onChangeView={setActiveView}
+            onChangeView={(view) => {
+              if (view === "intonation") {
+                setIntonationSubTab("intonation");
+                setIntonationSubTabNonce((n) => n + 1);
+              }
+              setActiveView(view);
+            }}
             semitoneShift={semitoneShift}
             onChangeSemitoneShift={setSemitoneShift}
             capo={capo}
             onChangeCapo={setCapo}
-            onOpenVocalAlign={() => setActiveView("intonation")}
+            onOpenVocalAlign={() => {
+              setIntonationSubTab("align");
+              setIntonationSubTabNonce((n) => n + 1);
+              setActiveView("intonation");
+            }}
             extractJob={currentSongJob}
             extracting={extractingSongId === songDetail.id}
             onTriggerExtractVocals={handleTriggerExtractVocals}
@@ -368,6 +384,7 @@ export function App() {
               activeKey={null}
               semitoneShift={0}
               onApplySemitoneShift={() => {}}
+              initialSubTab="intonation"
             />
           ) : !songDetail ? (
             <div className="mx-auto flex max-w-2xl flex-col items-center justify-center px-6 py-20 text-center">
@@ -447,6 +464,8 @@ export function App() {
               semitoneShift={semitoneShift}
               onApplySemitoneShift={setSemitoneShift}
               onBackToSheet={() => setActiveView("sheet")}
+              initialSubTab={intonationSubTab}
+              subTabTriggerNonce={intonationSubTabNonce}
             />
           ) : (
             <ChordSheetView
