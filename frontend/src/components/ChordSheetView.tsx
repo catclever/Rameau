@@ -1,0 +1,872 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Download,
+  Edit3,
+  Eye,
+  Music2,
+  ScrollText,
+  Sparkles,
+} from "lucide-react";
+import {
+  exportSongSheetText,
+  resolveApiError,
+  updateSongLyrics,
+} from "../api/client";
+import type {
+  AlignedChordSheetResponse,
+  InlineChordResponse,
+  SheetFormat,
+  SheetLineResponse,
+} from "../api/types";
+import { formatDuration } from "../utils/musicTheory";
+import { ChordVoicingPopover, type VoicingTab } from "./ChordVoicingPopover";
+
+interface ChordSheetViewProps {
+  songId: string;
+  sheet: AlignedChordSheetResponse | null;
+  loading: boolean;
+  error: string | null;
+  currentTime: number;
+  isPlaying: boolean;
+  isAudioSong: boolean;
+  semitoneShift: number;
+  capo: number;
+  preferredInstrument: VoicingTab;
+  onPreferredInstrumentChange: (inst: VoicingTab) => void;
+  onSeek: (sec: number) => void;
+  onLyricsUpdated: () => Promise<void>;
+  onAnnounce: (msg: string) => void;
+}
+
+const JIANPU_TOKEN_RE = /^([#b]?)([1-7])('+|,+)?([._=])?$/;
+
+function JianpuTokenSpan({ token }: { token: string }) {
+  if (token === "-") {
+    return <span className="inline-block px-0.5 text-muted">-</span>;
+  }
+  const match = JIANPU_TOKEN_RE.exec(token);
+  if (!match) {
+    return <span className="inline-block px-0.5">{token}</span>;
+  }
+  const [, accidental, digit, octMarks, rhythm] = match;
+  const hiDots = octMarks && octMarks[0] === "'" ? octMarks.length : 0;
+  const loDots = octMarks && octMarks[0] === "," ? octMarks.length : 0;
+
+  const rhythmClass =
+    rhythm === "_" ? "jp-eighth" : rhythm === "=" ? "jp-sixteenth" : "";
+
+  return (
+    <span
+      className={`jp-note ${rhythmClass}`}
+      title={token}
+    >
+      {hiDots > 0 && (
+        <span className="jp-dot-hi" aria-hidden="true">
+          {"·".repeat(hiDots)}
+        </span>
+      )}
+      <span className="jp-core">
+        {accidental && <span className="jp-acc">{accidental}</span>}
+        <span className="font-semibold">{digit}</span>
+        {rhythm === "." && <span className="jp-aug">.</span>}
+      </span>
+      {loDots > 0 && (
+        <span className="jp-dot-lo" aria-hidden="true">
+          {"·".repeat(loDots)}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function JianpuRow({ text }: { text: string }) {
+  const tokens = useMemo(() => text.trim().split(/\s+/).filter(Boolean), [text]);
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-sm text-patina tabular-nums py-0.5">
+      <span
+        aria-hidden="true"
+        className="inline-flex h-5 w-5 items-center justify-center rounded bg-patina-tint text-[11px] font-bold text-patina"
+      >
+        ♪
+      </span>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        {tokens.map((tok, i) => (
+          <JianpuTokenSpan key={`${i}-${tok}`} token={tok} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function ChordSheetView({
+  songId,
+  sheet,
+  loading,
+  error,
+  currentTime,
+  isPlaying,
+  isAudioSong,
+  semitoneShift,
+  capo,
+  preferredInstrument,
+  onPreferredInstrumentChange,
+  onSeek,
+  onLyricsUpdated,
+  onAnnounce,
+}: ChordSheetViewProps) {
+  const [showChords, setShowChords] = useState(true);
+  const [showJianpu, setShowJianpu] = useState(true);
+  const [showLyrics, setShowLyrics] = useState(true);
+  const [autoScroll, setAutoScroll] = useState(true);
+
+  // Export menu state
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  // LRC modal dialog state
+  const lrcDialogRef = useRef<HTMLDialogElement>(null);
+  const lrcTextareaId = useId();
+  const lrcTitleId = useId();
+  const [lrcDraft, setLrcDraft] = useState("");
+  const [savingLrc, setSavingLrc] = useState(false);
+  const [lrcError, setLrcError] = useState<string | null>(null);
+
+  // Popover state
+  const [popoverState, setPopoverState] = useState<{
+    chord: string;
+    rect: DOMRect;
+    pinned: boolean;
+    timestampSec: number | null;
+  } | null>(null);
+  const hoverCloseTimer = useRef<number | null>(null);
+
+  const activeLineRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledIdxRef = useRef<number>(-1);
+
+  // Reset per-song local UI state when switching songs
+  useEffect(() => {
+    setLrcDraft("");
+    setLrcError(null);
+    setPopoverState(null);
+    setExportOpen(false);
+    lastScrolledIdxRef.current = -1;
+  }, [songId]);
+
+  // Determine active line index from currentTime
+  const activeLineIndex = useMemo(() => {
+    if (!sheet || !isAudioSong || sheet.lines.length === 0) return -1;
+    for (let i = 0; i < sheet.lines.length; i += 1) {
+      const line = sheet.lines[i];
+      if (currentTime >= line.start_sec && currentTime < line.end_sec) {
+        return i;
+      }
+    }
+    return -1;
+  }, [sheet, isAudioSong, currentTime]);
+
+  // Determine active chord timestamp
+  const activeChordTimestamp = useMemo(() => {
+    if (activeLineIndex < 0 || !sheet) return null;
+    const line = sheet.lines[activeLineIndex];
+    if (!line || line.chords.length === 0) return null;
+    const sorted = [...line.chords].sort(
+      (a, b) => a.timestamp_sec - b.timestamp_sec,
+    );
+    let currentTs: number | null = null;
+    for (const ic of sorted) {
+      if (ic.timestamp_sec <= currentTime + 0.05) {
+        currentTs = ic.timestamp_sec;
+      }
+    }
+    return currentTs ?? sorted[0].timestamp_sec;
+  }, [sheet, activeLineIndex, currentTime]);
+
+  // Auto-scroll active line into view when playing
+  useEffect(() => {
+    if (!autoScroll || !isPlaying || activeLineIndex < 0) return;
+    if (lastScrolledIdxRef.current === activeLineIndex) return;
+    lastScrolledIdxRef.current = activeLineIndex;
+    const node = activeLineRef.current;
+    if (!node) return;
+    const reduced = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    node.scrollIntoView({
+      behavior: reduced ? "auto" : "smooth",
+      block: "center",
+    });
+  }, [autoScroll, isPlaying, activeLineIndex]);
+
+  // Close export dropdown on Escape or outside click
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExportOpen(false);
+    };
+    const onDown = (e: PointerEvent) => {
+      if (!exportMenuRef.current?.contains(e.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown);
+    };
+  }, [exportOpen]);
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimer.current !== null) {
+      window.clearTimeout(hoverCloseTimer.current);
+      hoverCloseTimer.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    cancelHoverClose();
+    hoverCloseTimer.current = window.setTimeout(() => {
+      setPopoverState((prev) => (prev && !prev.pinned ? null : prev));
+    }, 160);
+  }, [cancelHoverClose]);
+
+  const handleChordHover = useCallback(
+    (chord: string, timestampSec: number, el: HTMLElement) => {
+      if (!chord || chord === "N") return;
+      cancelHoverClose();
+      const rect = el.getBoundingClientRect();
+      setPopoverState((prev) => {
+        if (prev?.pinned && prev.chord !== chord) return prev;
+        return {
+          chord,
+          rect,
+          pinned: prev?.pinned ?? false,
+          timestampSec,
+        };
+      });
+    },
+    [cancelHoverClose],
+  );
+
+  const handleChordClick = useCallback(
+    (chord: string, timestampSec: number, el: HTMLElement) => {
+      if (isAudioSong) {
+        onSeek(timestampSec);
+      }
+      if (!chord || chord === "N") return;
+      cancelHoverClose();
+      const rect = el.getBoundingClientRect();
+      setPopoverState({
+        chord,
+        rect,
+        pinned: true,
+        timestampSec,
+      });
+    },
+    [cancelHoverClose, isAudioSong, onSeek],
+  );
+
+  const handleOpenLrcDialog = () => {
+    if (sheet && sheet.lines.length > 0 && !lrcDraft) {
+      const prefill = sheet.lines
+        .filter((l) => l.kind === "lyric" && l.text.trim())
+        .map((l) => {
+          const mins = Math.floor(l.start_sec / 60);
+          const secs = (l.start_sec % 60).toFixed(2).padStart(5, "0");
+          return `[${String(mins).padStart(2, "0")}:${secs}]${l.text}`;
+        })
+        .join("\n");
+      setLrcDraft(prefill);
+    }
+    setLrcError(null);
+    lrcDialogRef.current?.showModal();
+  };
+
+  const handleSaveLrc = async () => {
+    setSavingLrc(true);
+    setLrcError(null);
+    try {
+      await updateSongLyrics(songId, lrcDraft);
+      lrcDialogRef.current?.close();
+      await onLyricsUpdated();
+      onAnnounce("LRC 歌词已更新并重新对齐曲谱");
+    } catch (err) {
+      setLrcError(resolveApiError(err));
+    } finally {
+      setSavingLrc(false);
+    }
+  };
+
+  const handleExport = async (format: Exclude<SheetFormat, "json">) => {
+    setExporting(true);
+    setExportOpen(false);
+    try {
+      const content = await exportSongSheetText(songId, format, {
+        semitone_shift: semitoneShift,
+        capo,
+      });
+      const extMap: Record<Exclude<SheetFormat, "json">, string> = {
+        chordpro: "cho",
+        text: "txt",
+        html: "html",
+      };
+      const mimeMap: Record<Exclude<SheetFormat, "json">, string> = {
+        chordpro: "text/plain;charset=utf-8",
+        text: "text/plain;charset=utf-8",
+        html: "text/html;charset=utf-8",
+      };
+      const blob = new Blob([content], { type: mimeMap[format] });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const safeTitle = (sheet?.title || "rameau-sheet").replace(
+        /[\\/:*?"<>|]/g,
+        "_",
+      );
+      a.href = url;
+      a.download = `${safeTitle}.${extMap[format]}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onAnnounce(`已导出 ${extMap[format].toUpperCase()} 格式曲谱`);
+    } catch (err) {
+      onAnnounce(resolveApiError(err));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  if (loading && !sheet) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 lg:px-8 py-10">
+        <div className="rounded-2xl border border-stone bg-surface p-8 text-center text-sm text-muted">
+          正在生成并对齐曲谱…
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 lg:px-8 py-10">
+        <div
+          role="alert"
+          className="rounded-2xl border border-burgundy/30 bg-burgundy-tint p-6 text-sm text-burgundy"
+        >
+          {error}
+        </div>
+      </div>
+    );
+  }
+
+  if (!sheet) {
+    return null;
+  }
+
+  const renderChordButton = (
+    ic: InlineChordResponse,
+    keySuffix: string,
+    isLineActive: boolean,
+  ) => {
+    const isActiveChord =
+      isLineActive &&
+      activeChordTimestamp !== null &&
+      Math.abs(ic.timestamp_sec - activeChordTimestamp) < 0.05;
+
+    return (
+      <button
+        key={`${ic.timestamp_sec}-${ic.char_index}-${keySuffix}`}
+        type="button"
+        data-chord-pill="true"
+        onMouseEnter={(e) =>
+          handleChordHover(ic.chord, ic.timestamp_sec, e.currentTarget)
+        }
+        onMouseLeave={scheduleHoverClose}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleChordClick(ic.chord, ic.timestamp_sec, e.currentTarget);
+        }}
+        title={
+          ic.original_chord !== ic.chord
+            ? `原调 ${ic.original_chord} · 点击查看指法并试听`
+            : "悬停或点击查看指法并试听"
+        }
+        className={`inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-xs font-bold leading-none transition-colors ${
+          isActiveChord
+            ? "bg-burgundy text-white shadow-2xs"
+            : "bg-burgundy-tint/85 text-burgundy hover:bg-burgundy hover:text-white"
+        }`}
+      >
+        {ic.chord}
+      </button>
+    );
+  };
+
+  const renderLineContent = (
+    line: SheetLineResponse,
+    isLineActive: boolean,
+  ) => {
+    const hasLineJianpu = showJianpu && Boolean(line.jianpu_text);
+
+    if (line.kind === "instrumental") {
+      return (
+        <div className="space-y-1.5">
+          {showChords && line.chords.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {line.chords.map((ic, idx) => (
+                <span
+                  key={`${idx}-${ic.chord}`}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  {renderChordButton(ic, `inst-${idx}`, isLineActive)}
+                  {idx < line.chords.length - 1 && (
+                    <span className="text-stone text-xs select-none" aria-hidden="true">
+                      |
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+          {hasLineJianpu && line.jianpu_text && (
+            <JianpuRow text={line.jianpu_text} />
+          )}
+        </div>
+      );
+    }
+
+    // Lyric line with Jianpu enabled -> clean 3-tier stack (Chords / Jianpu / Lyrics)
+    if (hasLineJianpu && line.jianpu_text) {
+      const orderedChords = [...line.chords].sort(
+        (a, b) => a.char_index - b.char_index,
+      );
+      return (
+        <div className="space-y-1.5">
+          {showChords && orderedChords.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {orderedChords.map((ic, idx) =>
+                renderChordButton(ic, `stack-${idx}`, isLineActive),
+              )}
+            </div>
+          )}
+          <JianpuRow text={line.jianpu_text} />
+          {showLyrics && line.text && (
+            <p className="text-[15px] leading-relaxed text-ink tracking-wide">
+              {line.text}
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    // Standard aligned Chord-over-Lyric pairs
+    if (showChords && showLyrics) {
+      if (line.chords.length === 0) {
+        return (
+          <p className="text-[15px] leading-relaxed text-ink tracking-wide">
+            {line.text || "\u00A0"}
+          </p>
+        );
+      }
+
+      const ordered = [...line.chords].sort(
+        (a, b) => a.char_index - b.char_index,
+      );
+      const text = line.text;
+      const textLen = text.length;
+      const pairs: { chord: InlineChordResponse | null; slice: string }[] = [];
+
+      const firstPos = Math.min(Math.max(ordered[0].char_index, 0), textLen);
+      if (firstPos > 0) {
+        pairs.push({ chord: null, slice: text.slice(0, firstPos) });
+      }
+      for (let i = 0; i < ordered.length; i += 1) {
+        const ic = ordered[i];
+        const startPos = Math.min(Math.max(ic.char_index, 0), textLen);
+        const endPos =
+          i + 1 < ordered.length
+            ? Math.min(Math.max(ordered[i + 1].char_index, startPos), textLen)
+            : textLen;
+        pairs.push({ chord: ic, slice: text.slice(startPos, endPos) });
+      }
+
+      return (
+        <div className="flex flex-wrap items-end gap-y-2">
+          {pairs.map((pair, idx) => (
+            <span
+              key={idx}
+              className="inline-flex flex-col items-start justify-end mr-0.5"
+            >
+              <span className="mb-1 min-h-[22px] inline-flex items-center">
+                {pair.chord ? (
+                  renderChordButton(pair.chord, `pair-${idx}`, isLineActive)
+                ) : (
+                  <span aria-hidden="true">&nbsp;</span>
+                )}
+              </span>
+              <span className="text-[15px] leading-snug text-ink whitespace-pre-wrap">
+                {pair.slice || "\u00A0"}
+              </span>
+            </span>
+          ))}
+        </div>
+      );
+    }
+
+    if (showChords && !showLyrics) {
+      return (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {line.chords.map((ic, idx) =>
+            renderChordButton(ic, `chords-only-${idx}`, isLineActive),
+          )}
+        </div>
+      );
+    }
+
+    if (showLyrics) {
+      return (
+        <p className="text-[15px] leading-relaxed text-ink tracking-wide">
+          {line.text}
+        </p>
+      );
+    }
+
+    return (
+      <p className="text-xs italic text-muted">
+        已隐藏所有谱面图层，请在上方工具栏重新勾选。
+      </p>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 lg:px-8 py-5 pb-12">
+      {/* Compact Sheet Toolbar */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone bg-surface px-3.5 py-2 shadow-2xs">
+        {/* Layer toggles */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted mr-1">
+            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            图层:
+          </span>
+
+          {[
+            {
+              label: "和弦",
+              checked: showChords,
+              toggle: () => setShowChords((v) => !v),
+              disabled: false,
+            },
+            {
+              label: "简谱",
+              checked: showJianpu,
+              toggle: () => setShowJianpu((v) => !v),
+              disabled: !sheet.has_jianpu,
+            },
+            {
+              label: "歌词",
+              checked: showLyrics,
+              toggle: () => setShowLyrics((v) => !v),
+              disabled: !sheet.has_lyrics,
+            },
+          ].map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              aria-pressed={item.checked}
+              disabled={item.disabled}
+              onClick={item.toggle}
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                item.checked && !item.disabled
+                  ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
+                  : "border-stone bg-paper text-muted hover:text-ink"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+
+          {isAudioSong && (
+            <button
+              type="button"
+              aria-pressed={autoScroll}
+              onClick={() => setAutoScroll((v) => !v)}
+              className={`ml-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                autoScroll
+                  ? "border-patina/40 bg-patina-tint text-patina"
+                  : "border-stone bg-paper text-muted hover:text-ink"
+              }`}
+            >
+              <ScrollText className="h-3 w-3" aria-hidden="true" />
+              跟随滚动
+            </button>
+          )}
+        </div>
+
+        {/* Right: Edit LRC + Export Dropdown */}
+        <div className="flex items-center gap-2">
+          {isAudioSong && (
+            <button
+              type="button"
+              onClick={handleOpenLrcDialog}
+              className="inline-flex items-center gap-1 rounded-lg border border-stone bg-paper px-2.5 py-1 text-xs font-medium text-ink hover:border-burgundy hover:text-burgundy transition-colors"
+            >
+              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+              补录/编辑 LRC 歌词
+            </button>
+          )}
+
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              aria-expanded={exportOpen}
+              aria-haspopup="menu"
+              disabled={exporting}
+              onClick={() => setExportOpen((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-stone bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:border-burgundy hover:text-burgundy disabled:opacity-50 transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {exporting ? "导出中…" : "导出谱面"}
+            </button>
+
+            {exportOpen && (
+              <div
+                role="menu"
+                aria-label="导出格式选择"
+                className="absolute right-0 mt-1.5 w-44 rounded-xl border border-stone bg-surface p-1 shadow-lg z-30"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleExport("chordpro")}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs text-ink hover:bg-panel"
+                >
+                  <span>ChordPro</span>
+                  <span className="font-mono text-[10px] text-muted">.cho</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleExport("text")}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs text-ink hover:bg-panel"
+                >
+                  <span>纯文本弹唱谱</span>
+                  <span className="font-mono text-[10px] text-muted">.txt</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleExport("html")}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs text-ink hover:bg-panel"
+                >
+                  <span>独立网页打印版</span>
+                  <span className="font-mono text-[10px] text-muted">.html</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Sheet Header Card (Key / Capo / Jianpu Key Header / Credits) */}
+      <div className="mb-4 rounded-2xl border border-stone bg-surface px-5 py-4 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {sheet.target_key && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-panel px-2.5 py-0.5 font-mono font-semibold text-ink">
+                <Music2 className="h-3 w-3 text-burgundy" aria-hidden="true" />
+                音高调: {sheet.target_key}
+              </span>
+            )}
+            {sheet.capo > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-burgundy-tint px-2.5 py-0.5 font-mono font-semibold text-burgundy">
+                Capo {sheet.capo}
+                {sheet.play_key ? ` · ${sheet.play_key} 指法` : ""}
+              </span>
+            )}
+            {sheet.has_jianpu && sheet.jianpu_key_header && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-patina/30 bg-patina-tint px-2.5 py-0.5 font-mono font-semibold text-patina">
+                <Sparkles className="h-3 w-3" aria-hidden="true" />
+                首调简谱 {sheet.jianpu_key_header}
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] text-muted">
+            悬停或点击任意和弦查看吉他 / 乌克丽丽 / 钢琴指法与试听
+          </span>
+        </div>
+
+        {sheet.credits.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 border-t border-stone/60 pt-2 text-[11px] text-muted">
+            {sheet.credits.map((credit, idx) => (
+              <span key={idx}>{credit}</span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Sheet Lines */}
+      <div className="space-y-2.5">
+        {sheet.lines.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-stone bg-surface p-8 text-center text-sm text-muted">
+            暂无可展示的曲谱行。
+          </div>
+        ) : (
+          sheet.lines.map((line, idx) => {
+            const isActive = idx === activeLineIndex;
+            return (
+              <div
+                key={`${idx}-${line.start_sec}`}
+                ref={isActive ? activeLineRef : undefined}
+                onClick={() => {
+                  if (isAudioSong) {
+                    onSeek(line.start_sec);
+                  }
+                }}
+                className={`group relative rounded-xl border px-4 py-3 transition-colors ${
+                  isAudioSong ? "cursor-pointer" : ""
+                } ${
+                  isActive
+                    ? "border-burgundy/60 bg-burgundy-tint/45 shadow-xs"
+                    : "border-stone/75 bg-surface hover:border-stone hover:bg-surface"
+                }`}
+              >
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-2.5 bottom-2.5 w-1 rounded-r bg-burgundy"
+                  />
+                )}
+
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    {(line.label || line.kind === "instrumental") && (
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                            line.kind === "instrumental"
+                              ? "bg-panel text-muted border border-stone"
+                              : "bg-burgundy-tint text-burgundy"
+                          }`}
+                        >
+                          {line.label || "Instrumental"}
+                        </span>
+                      </div>
+                    )}
+
+                    {renderLineContent(line, isActive)}
+                  </div>
+
+                  {isAudioSong && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeek(line.start_sec);
+                      }}
+                      aria-label={`从 ${formatDuration(line.start_sec)} 开始播放`}
+                      className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
+                        isActive
+                          ? "bg-burgundy/10 text-burgundy font-semibold"
+                          : "text-muted/75 hover:bg-panel hover:text-ink"
+                      }`}
+                    >
+                      {formatDuration(line.start_sec)}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Hover / Click Voicing Popover */}
+      <ChordVoicingPopover
+        chord={popoverState?.chord ?? null}
+        anchorRect={popoverState?.rect ?? null}
+        pinned={popoverState?.pinned ?? false}
+        instrument={preferredInstrument}
+        onInstrumentChange={onPreferredInstrumentChange}
+        onClose={() => setPopoverState(null)}
+        onMouseEnter={cancelHoverClose}
+        onMouseLeave={scheduleHoverClose}
+        timestampSec={isAudioSong ? popoverState?.timestampSec : null}
+        onSeekToChord={isAudioSong ? onSeek : undefined}
+      />
+
+      {/* Native Modal Dialog for Editing LRC Lyrics */}
+      <dialog
+        ref={lrcDialogRef}
+        closedby="any"
+        aria-labelledby={lrcTitleId}
+        className="m-auto w-full max-w-xl rounded-2xl border border-stone bg-surface p-0 text-ink shadow-xl"
+      >
+        <div className="border-b border-stone px-5 py-3.5 flex items-center justify-between">
+          <h1 id={lrcTitleId} className="font-serif text-base font-bold text-ink">
+            补录 / 编辑 LRC 歌词
+          </h1>
+          <button
+            type="button"
+            onClick={() => lrcDialogRef.current?.close()}
+            className="rounded-lg px-2 py-1 text-xs text-muted hover:bg-panel hover:text-ink"
+          >
+            关闭
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3">
+          <p className="text-xs text-muted">
+            粘贴标准 LRC 时间轴歌词（如{" "}
+            <code className="rounded bg-panel px-1 py-0.5 font-mono">
+              [00:12.40]第一句歌词
+            </code>
+            ），保存后后端将自动按时间重新对齐和弦与简谱。
+          </p>
+
+          <div>
+            <label htmlFor={lrcTextareaId} className="visually-hidden">
+              LRC 歌词内容
+            </label>
+            <textarea
+              id={lrcTextareaId}
+              rows={10}
+              autoFocus
+              value={lrcDraft}
+              onChange={(e) => setLrcDraft(e.target.value)}
+              placeholder="[00:12.00]故事的小黄花&#10;[00:16.50]从出生那年就飘着"
+              className="w-full rounded-xl border border-stone bg-paper/70 p-3 font-mono text-xs text-ink"
+            />
+          </div>
+
+          {lrcError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-burgundy/30 bg-burgundy-tint px-3 py-2 text-xs text-burgundy"
+            >
+              {lrcError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => lrcDialogRef.current?.close()}
+              className="rounded-lg border border-stone bg-surface px-3.5 py-1.5 text-xs font-medium text-muted hover:text-ink"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={savingLrc}
+              onClick={handleSaveLrc}
+              className="rounded-lg bg-burgundy px-4 py-1.5 text-xs font-medium text-white hover:bg-burgundy-hover disabled:opacity-50"
+            >
+              {savingLrc ? "保存对齐中…" : "保存并重新对齐"}
+            </button>
+          </div>
+        </div>
+      </dialog>
+    </div>
+  );
+}

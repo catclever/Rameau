@@ -1,0 +1,147 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #FAF7F2;
+  --color-surface: #FFFFFF;
+  --color-panel: #F4EFE7;
+  --color-stone: #E5DDD0;
+  --color-burgundy: #722F37;
+  --color-burgundy-hover: #933C46;
+  --color-burgundy-tint: #F8ECEE;
+  --color-patina: #2F6E62;
+  --color-patina-tint: #EAF3F1;
+  --color-ink: #241C1B;
+  --color-muted: #6E625E;
+
+  --font-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-sans: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    background-color: #FAF7F2;
+    color: #241C1B;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    background-color: #FAF7F2;
+    color: #241C1B;
+    min-height: 100dvh;
+  }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2.5px solid #722F37;
+    outline-offset: 2px;
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(36, 28, 27, 0.36);
+    backdrop-filter: blur(2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Editorial Jianpu token typography */
+.jp-note {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  min-width: 1.05em;
+  line-height: 1.05;
+  vertical-align: middle;
+}
+
+.jp-core {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  padding-bottom: 1px;
+}
+
+.jp-eighth .jp-core {
+  border-bottom: 1.5px solid currentColor;
+  padding-bottom: 2px;
+}
+
+.jp-sixteenth .jp-core {
+  border-bottom: 3px double currentColor;
+  padding-bottom: 2px;
+}
+
+.jp-dot-hi,
+.jp-dot-lo {
+  font-size: 0.68em;
+  line-height: 0.65;
+  letter-spacing: 0.05em;
+  color: inherit;
+}
+
+.jp-acc {
+  font-size: 0.72em;
+  margin-right: 0.04em;
+  vertical-align: super;
+}
+
+.jp-aug {
+  font-weight: 700;
+  margin-left: 0.05em;
+}
+
+/* Custom subtle scrollbars for editorial feel */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D8CFC2;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B9ADA0;
+}
