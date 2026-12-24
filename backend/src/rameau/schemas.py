@@ -10,6 +10,7 @@ SongSourceType = Literal["audio", "chordpro"]
 JobStatus = Literal["queued", "running", "completed", "failed"]
 SearchSource = Literal["qq", "netease", "youtube", "all"]
 LxSource = Literal["tx", "wy", "kw", "kg", "mg"]
+StemName = Literal["mix", "vocals", "instrumental"]
 SheetFormat = Literal["json", "chordpro", "text", "html"]
 VoicingInstrument = Literal["guitar", "ukulele", "piano", "all"]
 PitchBackend = Literal["auto", "crepe_onnx", "pyin"]
@@ -54,9 +55,23 @@ class AudioJobCreateRequest(BaseModel):
     source_ref: str = Field(
         ...,
         min_length=1,
-        description="Local audio file path/reference or online URL (YouTube, Bilibili, etc.).",
+        description="Local audio file path/reference, lx:// URI, or online URL.",
     )
     job_type: str = Field(default="analyze_audio", min_length=1)
+    extract_vocals: bool = False
+    lrc_text: str | None = None
+
+
+class LyricsUpdateRequest(BaseModel):
+    """Request payload for PUT /api/v1/songs/{song_id}/lyrics."""
+
+    lrc_text: str
+
+
+class SongDeleteResponse(BaseModel):
+    """Response payload for DELETE /api/v1/songs/{song_id}."""
+
+    deleted: str
 
 
 class AssetResponse(BaseModel):

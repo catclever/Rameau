@@ -29,7 +29,10 @@ class Settings(BaseSettings):
     onnx_intra_threads: int = Field(default=4, gt=0)
     worker_poll_interval: float = Field(default=1.0, gt=0.0)
     job_lease_seconds: int = Field(default=300, gt=0)
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    frontend_dist_dir: Path = Path("../frontend/dist")
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
     lx_music_api_url: str = "http://172.16.51.7:9510"
     qq_music_api_url: str = "http://172.16.51.7:9502"
     netease_api_url: str = "http://172.16.51.7:9501"

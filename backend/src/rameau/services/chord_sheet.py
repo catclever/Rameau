@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from rameau.engines.chordino import ChordSegment
 from rameau.engines.quantizer import NoteEvent
+from rameau.services.chordpro import parse_chordpro_header
 from rameau.services.jianpu import (
     JianpuNote,
     format_line_jianpu,
@@ -41,6 +42,38 @@ _LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _INLINE_WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _JIANPU_TOKEN_RE = re.compile(r"^([#b]?)([1-7])('+|,+)?([._=])?$")
+_CHORDPRO_DIRECTIVE_LINE_RE = re.compile(
+    r"^\s*\{([a-zA-Z_][a-zA-Z0-9_-]*)(?:\s*:\s*(.*?))?\s*\}\s*$"
+)
+_CHORDPRO_INLINE_CHORD_RE = re.compile(r"\[([^\]]+)\]")
+_CHORDPRO_META_DIRECTIVES = frozenset(
+    {"t", "title", "st", "subtitle", "a", "artist", "k", "key", "tempo", "time", "capo"}
+)
+_CHORDPRO_COMMENT_DIRECTIVES = frozenset(
+    {"c", "comment", "ci", "comment_italic", "cb", "comment_box"}
+)
+_CHORDPRO_SECTION_START_DEFAULTS: dict[str, str] = {
+    "soc": "Chorus",
+    "start_of_chorus": "Chorus",
+    "sov": "Verse",
+    "start_of_verse": "Verse",
+    "sob": "Bridge",
+    "start_of_bridge": "Bridge",
+    "soi": "Intro",
+    "start_of_intro": "Intro",
+}
+_CHORDPRO_SECTION_END_DIRECTIVES = frozenset(
+    {
+        "eoc",
+        "end_of_chorus",
+        "eov",
+        "end_of_verse",
+        "eob",
+        "end_of_bridge",
+        "eoi",
+        "end_of_intro",
+    }
+)
 
 _ZH_CREDIT_RE = re.compile(
     r"^(词|曲|作词|作曲|编曲|制作人|吉他|混音|母带|录音|演唱|原唱|词曲)\s*[:：]"
@@ -754,6 +787,165 @@ def align_chords_and_lyrics(
     )
 
 
+def parse_chordpro_to_sheet(
+    chordpro_text: str,
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    original_key: str | None = None,
+    semitone_shift: int = 0,
+    capo: int = 0,
+) -> AlignedChordSheet:
+    """Convert ChordPro text into an AlignedChordSheet with transposition and capo info."""
+    if capo < 0:
+        raise ValueError("capo must be >= 0.")
+
+    headers = parse_chordpro_header(chordpro_text)
+    clean_title = (title or "").strip() or headers.get("title") or "Untitled"
+    clean_artist = (artist or "").strip() or headers.get("artist") or None
+    clean_orig_key = (original_key or "").strip() or headers.get("key") or None
+
+    target_key: str | None = None
+    key_signature: KeySignature | None = None
+    play_key: str | None = None
+
+    if clean_orig_key is not None:
+        try:
+            target_key = transpose_key(clean_orig_key, semitone_shift)
+            key_signature = get_key_signature(target_key)
+            play_key = transpose_key(target_key, -capo)
+        except ValueError:
+            target_key = clean_orig_key
+            play_key = clean_orig_key
+
+    prefer_flats_target = key_prefers_flats(target_key)
+    prefer_flats_display = key_prefers_flats(play_key if capo else target_key)
+    display_shift = semitone_shift - capo
+
+    sheet_lines: list[SheetLine] = []
+    target_chords: list[str] = []
+    has_lyrics = False
+    pending_label: str | None = None
+    line_index = 0
+
+    for raw_line in chordpro_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        dir_match = _CHORDPRO_DIRECTIVE_LINE_RE.match(stripped)
+        if dir_match:
+            dir_name = dir_match.group(1).lower()
+            dir_val = (dir_match.group(2) or "").strip()
+            if dir_name in _CHORDPRO_META_DIRECTIVES:
+                continue
+            if dir_name in _CHORDPRO_COMMENT_DIRECTIVES:
+                pending_label = dir_val or None
+                continue
+            if dir_name in _CHORDPRO_SECTION_START_DEFAULTS:
+                pending_label = dir_val or _CHORDPRO_SECTION_START_DEFAULTS[dir_name]
+                continue
+            if dir_name in _CHORDPRO_SECTION_END_DIRECTIVES:
+                pending_label = None
+                continue
+            continue
+
+        lyric_parts: list[str] = []
+        raw_inline: list[tuple[int, str]] = []
+        cursor = 0
+        acc_len = 0
+
+        for match in _CHORDPRO_INLINE_CHORD_RE.finditer(raw_line):
+            segment = raw_line[cursor : match.start()]
+            if segment:
+                lyric_parts.append(segment)
+                acc_len += len(segment)
+            raw_chord = match.group(1).strip()
+            if raw_chord:
+                raw_inline.append((acc_len, raw_chord))
+            cursor = match.end()
+
+        tail = raw_line[cursor:]
+        if tail:
+            lyric_parts.append(tail)
+
+        plain_text = "".join(lyric_parts)
+        line_start = round(line_index * 4.0, 3)
+        line_end = round((line_index + 1) * 4.0, 3)
+        line_index += 1
+
+        inline_chords: list[InlineChord] = []
+        is_instrumental = not plain_text.strip() and bool(raw_inline)
+
+        for idx, (char_idx, raw_chord) in enumerate(raw_inline):
+            orig_chord = normalize_chord_label(raw_chord)
+            target_chord = transpose_chord(
+                orig_chord,
+                semitone_shift,
+                prefer_flats=prefer_flats_target,
+            )
+            display_chord = transpose_chord(
+                orig_chord,
+                display_shift,
+                prefer_flats=prefer_flats_display,
+            )
+            if target_chord != "N":
+                target_chords.append(target_chord)
+
+            inline_chords.append(
+                InlineChord(
+                    char_index=idx if is_instrumental else char_idx,
+                    chord=display_chord,
+                    original_chord=orig_chord,
+                    timestamp_sec=line_start,
+                )
+            )
+
+        if is_instrumental:
+            sheet_lines.append(
+                SheetLine(
+                    kind="instrumental",
+                    label=pending_label,
+                    start_sec=line_start,
+                    end_sec=line_end,
+                    text="",
+                    chords=inline_chords,
+                )
+            )
+            pending_label = None
+        else:
+            has_lyrics = True
+            sheet_lines.append(
+                SheetLine(
+                    kind="lyric",
+                    label=pending_label,
+                    start_sec=line_start,
+                    end_sec=line_end,
+                    text=plain_text,
+                    chords=inline_chords,
+                )
+            )
+            pending_label = None
+
+    capo_recs = recommend_capo(target_chords, target_key)
+    return AlignedChordSheet(
+        title=clean_title,
+        artist=clean_artist,
+        original_key=clean_orig_key,
+        target_key=target_key,
+        semitone_shift=semitone_shift,
+        capo=capo,
+        play_key=play_key,
+        key_signature=key_signature,
+        capo_recommendations=capo_recs,
+        credits=[],
+        lines=sheet_lines,
+        has_lyrics=has_lyrics,
+        jianpu_key_header=None,
+        has_jianpu=False,
+    )
+
+
 def render_chordpro(sheet: AlignedChordSheet) -> str:
     """Render an AlignedChordSheet as standard ChordPro text."""
     out: list[str] = [f"{{title: {sheet.title}}}"]
@@ -775,6 +967,9 @@ def render_chordpro(sheet: AlignedChordSheet) -> str:
             if chord_tokens:
                 out.append(chord_tokens)
             continue
+
+        if line.label:
+            out.append(f"{{comment: {line.label}}}")
 
         if not line.chords:
             out.append(line.text)

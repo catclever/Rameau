@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import shutil
 import sqlite3
 import tempfile
 import uuid
@@ -23,11 +24,12 @@ from rameau.db import connect, init_db
 from rameau.engines import EngineNotInstalledError
 from rameau.engines.crepe_pitch import CrepePitchTracker
 from rameau.engines.key_align import KeyAligner, VocalAlignmentResult
-from rameau.engines.quantizer import segment_pitch_contour
+from rameau.engines.quantizer import NoteEvent, segment_pitch_contour
 from rameau.engines.vocal_sep import MdxVocalSeparator
 from rameau.schemas import (
     AlignedChordSheetResponse,
     AlignSheetRequest,
+    AssetResponse,
     AudioJobCreateRequest,
     CandidateKeyResponse,
     CapoRecommendationResponse,
@@ -46,6 +48,7 @@ from rameau.schemas import (
     JobStatus,
     KeySignatureResponse,
     LxSource,
+    LyricsUpdateRequest,
     MatchedSegmentResponse,
     MusicDownloadRequest,
     MusicDownloadResponse,
@@ -57,8 +60,10 @@ from rameau.schemas import (
     SheetFormat,
     SheetLineResponse,
     SongChordsResponse,
+    SongDeleteResponse,
     SongDetailResponse,
     SongResponse,
+    StemName,
     TrackCandidateResponse,
     TrackSearchResponse,
     VocalAlignmentResponse,
@@ -73,13 +78,20 @@ from rameau.services.audio_io import (
 from rameau.services.chord_sheet import (
     AlignedChordSheet,
     align_chords_and_lyrics,
+    parse_chordpro_to_sheet,
     render_chordpro,
     render_html_sheet,
     render_text_sheet,
 )
 from rameau.services.chord_voicings import get_chord_voicings
 from rameau.services.jianpu import notes_to_jianpu, render_jianpu_text
-from rameau.services.jobs import count_jobs_by_status, get_job, list_jobs
+from rameau.services.jobs import (
+    count_jobs_by_status,
+    enqueue_job,
+    find_active_song_job,
+    get_job,
+    list_jobs,
+)
 from rameau.services.music_search import (
     MusicSourceError,
     download_lx_track,
@@ -100,9 +112,11 @@ from rameau.services.pitch_accuracy import IntonationReport, analyze_intonation_
 from rameau.services.songs import (
     create_audio_song,
     create_chordpro_song,
+    delete_song,
     get_asset,
     get_song_detail,
     list_songs,
+    upsert_asset,
 )
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
@@ -324,7 +338,7 @@ def _resolve_song_audio_path(cfg: Settings, song: dict[str, Any]) -> Path | None
     source_ref_raw = song.get("source_ref")
     if isinstance(source_ref_raw, str):
         source_ref = source_ref_raw.strip()
-        if source_ref and not source_ref.lower().startswith(("http://", "https://")):
+        if source_ref and not source_ref.lower().startswith(("http://", "https://", "lx://")):
             try:
                 ref_path = Path(source_ref)
                 if ref_path.is_file():
@@ -907,6 +921,116 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             filename=audio_path.name,
         )
 
+    @api.post(
+        "/songs/{song_id}/extract-vocals",
+        response_model=JobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["songs"],
+    )
+    def trigger_extract_vocals(song_id: str) -> JobResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        audio_path = _resolve_song_audio_path(cfg, song)
+        if audio_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Local audio is not available for song '{song_id}'.",
+            )
+
+        existing = find_active_song_job(cfg.db_path, song_id, "extract_vocals_and_melody")
+        if existing is not None:
+            return JobResponse(**existing)
+
+        job = enqueue_job(
+            cfg.db_path,
+            job_type="extract_vocals_and_melody",
+            song_id=song_id,
+            payload={"audio_path": str(audio_path)},
+        )
+        return JobResponse(**job)
+
+    @api.get("/songs/{song_id}/stems/{stem}", tags=["songs"])
+    def get_song_stem(song_id: str, stem: StemName) -> FileResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        stem_path: Path | None = None
+        if stem == "mix":
+            stem_path = _resolve_song_audio_path(cfg, song)
+        else:
+            asset_type = "stem_vocals" if stem == "vocals" else "stem_instrumental"
+            asset = get_asset(cfg.db_path, song_id, asset_type)
+            if asset is not None:
+                candidate = Path(asset["rel_path"])
+                if not candidate.is_absolute():
+                    candidate = cfg.data_dir / candidate
+                if candidate.is_file():
+                    stem_path = candidate
+
+        if stem_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Stem '{stem}' is not available for song '{song_id}'.",
+            )
+
+        return FileResponse(
+            stem_path,
+            media_type=_guess_audio_media_type(stem_path),
+            filename=stem_path.name,
+        )
+
+    @api.put("/songs/{song_id}/lyrics", response_model=AssetResponse, tags=["songs"])
+    def update_song_lyrics(song_id: str, payload: LyricsUpdateRequest) -> AssetResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        song_dir = cfg.songs_dir / song_id
+        song_dir.mkdir(parents=True, exist_ok=True)
+        lrc_path = song_dir / "lyrics.lrc"
+        lrc_path.write_text(payload.lrc_text, encoding="utf-8")
+        try:
+            rel_path = lrc_path.resolve().relative_to(cfg.data_dir.resolve()).as_posix()
+        except ValueError:
+            rel_path = f"songs/{song_id}/lyrics.lrc"
+
+        asset = upsert_asset(
+            cfg.db_path,
+            song_id=song_id,
+            asset_type="lyrics_lrc",
+            rel_path=rel_path,
+            meta={"source": "manual_edit", "length": len(payload.lrc_text)},
+        )
+        return AssetResponse(**asset)
+
+    @api.delete("/songs/{song_id}", response_model=SongDeleteResponse, tags=["songs"])
+    def remove_song(song_id: str) -> SongDeleteResponse:
+        deleted = delete_song(cfg.db_path, song_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        song_dir = (cfg.songs_dir / song_id).resolve()
+        songs_root = cfg.songs_dir.resolve()
+        if song_dir.parent == songs_root and song_dir.exists():
+            shutil.rmtree(song_dir, ignore_errors=True)
+
+        return SongDeleteResponse(deleted=song_id)
+
     @api.get("/songs/{song_id}/chords", response_model=SongChordsResponse, tags=["songs"])
     def get_song_chords(
         song_id: str,
@@ -1043,6 +1167,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=f"Song '{song_id}' not found.",
             )
 
+        if song["source_type"] == "chordpro":
+            sheet = parse_chordpro_to_sheet(
+                song.get("chordpro_text") or "",
+                title=song["title"],
+                artist=song.get("artist"),
+                original_key=song.get("original_key"),
+                semitone_shift=semitone_shift,
+                capo=capo,
+            )
+            return _render_sheet_response(sheet, sheet_format, audio_src=None)
+
         chords_asset = get_asset(cfg.db_path, song_id, "chords_json")
         if chords_asset is None:
             raise HTTPException(
@@ -1085,6 +1220,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except OSError:
                     lrc_text = None
 
+        melody_notes: list[NoteEvent] | None = None
+        tempo_bpm: float | None = None
+        melody_asset = get_asset(cfg.db_path, song_id, "melody_notes_json")
+        if melody_asset is not None:
+            melody_path = Path(melody_asset["rel_path"])
+            if not melody_path.is_absolute():
+                melody_path = cfg.data_dir / melody_path
+            if melody_path.is_file():
+                try:
+                    melody_payload = json.loads(melody_path.read_text(encoding="utf-8"))
+                    raw_tempo = melody_payload.get("tempo_bpm")
+                    if raw_tempo is not None:
+                        tempo_bpm = float(raw_tempo)
+                    parsed_notes: list[NoteEvent] = []
+                    for item in melody_payload.get("notes") or []:
+                        midi_val = int(item["midi"])
+                        parsed_notes.append(
+                            NoteEvent(
+                                start_sec=float(item["start_sec"]),
+                                end_sec=float(item["end_sec"]),
+                                midi=midi_val,
+                                raw_midi=float(item.get("raw_midi", midi_val)),
+                                confidence=float(item.get("confidence", 1.0)),
+                                beats=(
+                                    float(item["beats"])
+                                    if item.get("beats") is not None
+                                    else None
+                                ),
+                                start_beat=(
+                                    float(item["start_beat"])
+                                    if item.get("start_beat") is not None
+                                    else None
+                                ),
+                            )
+                        )
+                    if parsed_notes:
+                        melody_notes = parsed_notes
+                except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    melody_notes = None
+                    tempo_bpm = None
+
         original_key_raw = payload.get("original_key") or song.get("original_key")
         original_key = str(original_key_raw).strip() if original_key_raw else None
         raw_duration = payload.get("duration_sec")
@@ -1099,6 +1275,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             capo=capo,
             duration_sec=float(raw_duration) if raw_duration is not None else None,
             line_start_snap_sec=line_start_snap_sec,
+            melody_notes=melody_notes,
+            tempo_bpm=tempo_bpm,
         )
 
         audio_src: str | None = None
@@ -1142,6 +1320,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             artist=payload.artist,
             source_ref=payload.source_ref,
             job_type=payload.job_type,
+            extract_vocals=payload.extract_vocals,
+            lrc_text=payload.lrc_text,
         )
         return JobCreateResponse(song=SongResponse(**song), job=JobResponse(**job))
 
@@ -1155,6 +1335,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         file: UploadFile = File(...),
         title: str | None = Form(default=None),
         artist: str | None = Form(default=None),
+        extract_vocals: bool = Form(default=False),
+        lrc_text: str | None = Form(default=None),
     ) -> JobCreateResponse:
         filename = (file.filename or "").strip()
         ext = Path(filename).suffix.lower()
@@ -1214,6 +1396,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 artist=resolved_artist,
                 source_ref=str(saved_path),
                 song_id=song_id,
+                extract_vocals=extract_vocals,
+                lrc_text=lrc_text,
             )
         except Exception:
             _cleanup_uploaded_file(saved_path, song_dir)
@@ -1370,6 +1554,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JobResponse(**job)
 
     app.include_router(api)
+
+    dist_dir = cfg.frontend_dist_dir.resolve()
+    index_html = dist_dir / "index.html"
+    if index_html.is_file():
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            cleaned = full_path.lstrip("/")
+            if cleaned == "api" or cleaned.startswith("api/") or "\x00" in cleaned:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Not Found",
+                )
+            if cleaned:
+                candidate = (dist_dir / cleaned).resolve()
+                if not candidate.is_relative_to(dist_dir):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Not Found",
+                    )
+                if candidate != dist_dir and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
     return app
 
 

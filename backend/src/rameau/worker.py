@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import threading
@@ -14,12 +15,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from rameau.config import Settings, get_settings
 from rameau.db import init_db
 from rameau.engines.chordino import ChordinoExtractor
+from rameau.engines.crepe_pitch import CrepePitchTracker, save_pitch_contour
 from rameau.engines.key_align import KeyAligner
-from rameau.services.audio_io import normalize_to_wav, probe_audio, resolve_audio_source
+from rameau.engines.quantizer import segment_pitch_contour
+from rameau.engines.vocal_sep import MdxVocalSeparator
+from rameau.services.audio_io import (
+    AudioProcessingError,
+    normalize_to_wav,
+    probe_audio,
+    resolve_audio_source,
+)
 from rameau.services.jobs import (
     claim_next_job,
     complete_job,
@@ -27,7 +37,8 @@ from rameau.services.jobs import (
     recover_stale_jobs,
     update_job_progress,
 )
-from rameau.services.songs import update_song_status, upsert_asset
+from rameau.services.music_search import LX_SOURCES, download_lx_track
+from rameau.services.songs import get_asset, get_song_detail, update_song_status, upsert_asset
 
 logger = logging.getLogger("rameau.worker")
 
@@ -55,6 +66,233 @@ def _relative_to_data_dir(file_path: Path, data_dir: Path, fallback: str) -> str
         return fallback
 
 
+def _parse_lx_source_ref(source_ref: str) -> tuple[str, str] | None:
+    """Parse an `lx://<source>/<track_id>` reference, returning None for non-LX refs."""
+    cleaned = source_ref.strip()
+    if not cleaned.lower().startswith("lx://"):
+        return None
+    parsed = urlparse(cleaned)
+    lx_source = parsed.netloc.strip().lower()
+    track_id = parsed.path.lstrip("/").strip()
+    if lx_source not in LX_SOURCES:
+        allowed = ", ".join(sorted(LX_SOURCES))
+        raise ValueError(
+            f"Unsupported LX Music source '{lx_source}' in '{source_ref}'. "
+            f"Expected one of: {allowed}."
+        )
+    if not track_id:
+        raise ValueError(f"Missing track_id in LX Music reference '{source_ref}'.")
+    return lx_source, track_id
+
+
+def _save_lyrics_asset(
+    db_path: Path,
+    data_dir: Path,
+    *,
+    song_id: str,
+    song_dir: Path,
+    lrc_text: str,
+    source_label: str,
+) -> str:
+    """Persist LRC text to `<song_dir>/lyrics.lrc` and upsert the `lyrics_lrc` asset."""
+    lrc_path = song_dir / "lyrics.lrc"
+    lrc_path.write_text(lrc_text, encoding="utf-8")
+    lrc_rel_path = _relative_to_data_dir(
+        lrc_path,
+        data_dir,
+        fallback=f"songs/{song_id}/lyrics.lrc",
+    )
+    upsert_asset(
+        db_path,
+        song_id=song_id,
+        asset_type="lyrics_lrc",
+        rel_path=lrc_rel_path,
+        meta={"source": source_label, "length": len(lrc_text)},
+    )
+    return lrc_rel_path
+
+
+def _resolve_song_audio_for_worker(cfg: Settings, song: dict[str, Any]) -> Path:
+    """Locate local audio for a song, preferring stereo `source.*`, then `normalized_wav`."""
+    song_id = str(song["id"])
+    song_dir = cfg.songs_dir / song_id
+    if song_dir.is_dir():
+        for candidate in sorted(song_dir.glob("source.*")):
+            if candidate.is_file() and candidate.suffix.lower() not in {".part", ".ytdl"}:
+                return candidate
+
+    wav_asset = get_asset(cfg.db_path, song_id, "normalized_wav")
+    if wav_asset is not None:
+        wav_path = Path(wav_asset["rel_path"])
+        if not wav_path.is_absolute():
+            wav_path = cfg.data_dir / wav_path
+        if wav_path.is_file():
+            return wav_path
+
+    fallback_norm = song_dir / "normalized.wav"
+    if fallback_norm.is_file():
+        return fallback_norm
+
+    source_ref_raw = song.get("source_ref")
+    if isinstance(source_ref_raw, str):
+        source_ref = source_ref_raw.strip()
+        if source_ref and not source_ref.lower().startswith(("http://", "https://", "lx://")):
+            ref_path = Path(source_ref)
+            if ref_path.is_file():
+                return ref_path
+            if not ref_path.is_absolute():
+                rel_candidate = cfg.data_dir / ref_path
+                if rel_candidate.is_file():
+                    return rel_candidate
+
+    raise AudioProcessingError(f"Audio file is not available for song '{song_id}'.")
+
+
+def _run_vocals_and_melody_pipeline(
+    context: JobContext,
+    *,
+    song_id: str,
+    song_dir: Path,
+    audio_path: Path,
+) -> dict[str, Any]:
+    """Run MDX vocal separation, CREPE pitch tracking, and melody quantization."""
+    cfg = context.settings
+    song_dir.mkdir(parents=True, exist_ok=True)
+
+    context.report_progress("separate_vocals", 20)
+    separator = MdxVocalSeparator(
+        model_path=cfg.resolved_vocal_sep_model_path,
+        device=cfg.openvino_device,
+        intra_op_threads=cfg.onnx_intra_threads,
+    )
+    sep_res = separator.separate(audio_path, song_dir, save_instrumental=True)
+    vocals_rel = _relative_to_data_dir(
+        sep_res.vocals_path,
+        cfg.data_dir,
+        fallback=f"songs/{song_id}/vocals.wav",
+    )
+    sep_meta = {
+        "duration_sec": round(float(sep_res.duration_sec), 4),
+        "sample_rate": int(sep_res.sample_rate),
+        "engine": sep_res.engine,
+        "provider": sep_res.provider,
+        "chunk_count": int(sep_res.chunk_count),
+    }
+    upsert_asset(
+        cfg.db_path,
+        song_id=song_id,
+        asset_type="stem_vocals",
+        rel_path=vocals_rel,
+        meta=sep_meta,
+    )
+
+    inst_rel: str | None = None
+    if sep_res.instrumental_path is not None:
+        inst_rel = _relative_to_data_dir(
+            sep_res.instrumental_path,
+            cfg.data_dir,
+            fallback=f"songs/{song_id}/instrumental.wav",
+        )
+        upsert_asset(
+            cfg.db_path,
+            song_id=song_id,
+            asset_type="stem_instrumental",
+            rel_path=inst_rel,
+            meta=sep_meta,
+        )
+
+    context.report_progress("track_vocal_pitch", 60)
+    tracker = CrepePitchTracker(
+        model_path=cfg.resolved_crepe_model_path,
+        device=cfg.openvino_device,
+        intra_op_threads=cfg.onnx_intra_threads,
+    )
+    contour, pitch_engine, provider_name, pitch_duration_sec = tracker.extract_contour(
+        sep_res.vocals_path,
+        backend="auto",
+    )
+    pitch_npy_path = save_pitch_contour(song_dir / "vocal_pitch.npy", contour)
+    pitch_rel = _relative_to_data_dir(
+        pitch_npy_path,
+        cfg.data_dir,
+        fallback=f"songs/{song_id}/vocal_pitch.npy",
+    )
+    frame_count = int(contour.shape[0]) if hasattr(contour, "shape") else len(contour)
+    if hasattr(contour, "shape") and frame_count > 0:
+        voiced_frame_count = int((contour[:, 1] > 0.0).sum())
+    else:
+        voiced_frame_count = sum(1 for row in contour if float(row[1]) > 0.0)
+    upsert_asset(
+        cfg.db_path,
+        song_id=song_id,
+        asset_type="vocal_pitch_npy",
+        rel_path=pitch_rel,
+        meta={
+            "engine": pitch_engine,
+            "provider": provider_name,
+            "frame_count": frame_count,
+            "voiced_frame_count": voiced_frame_count,
+            "duration_sec": round(float(pitch_duration_sec), 4),
+        },
+    )
+
+    context.report_progress("quantize_melody", 85)
+    quantized = segment_pitch_contour(
+        contour,
+        audio_path=sep_res.vocals_path,
+        grid_subdivision=8,
+    )
+    time_signature = "4/4"
+    melody_payload = {
+        "tempo_bpm": quantized.tempo_bpm,
+        "time_signature": time_signature,
+        "pitch_engine": pitch_engine,
+        "notes": [
+            {
+                "start_sec": round(float(note.start_sec), 4),
+                "end_sec": round(float(note.end_sec), 4),
+                "midi": int(note.midi),
+                "confidence": round(float(note.confidence), 4),
+            }
+            for note in quantized.notes
+        ],
+    }
+    melody_path = song_dir / "melody_notes.json"
+    melody_path.write_text(
+        json.dumps(melody_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    melody_rel = _relative_to_data_dir(
+        melody_path,
+        cfg.data_dir,
+        fallback=f"songs/{song_id}/melody_notes.json",
+    )
+    upsert_asset(
+        cfg.db_path,
+        song_id=song_id,
+        asset_type="melody_notes_json",
+        rel_path=melody_rel,
+        meta={
+            "note_count": len(quantized.notes),
+            "tempo_bpm": quantized.tempo_bpm,
+            "time_signature": time_signature,
+            "pitch_engine": pitch_engine,
+        },
+    )
+
+    context.report_progress("persist_assets", 100)
+    return {
+        "song_id": song_id,
+        "stem_vocals": vocals_rel,
+        "stem_instrumental": inst_rel,
+        "vocal_pitch_npy": pitch_rel,
+        "melody_notes_json": melody_rel,
+        "note_count": len(quantized.notes),
+        "tempo_bpm": quantized.tempo_bpm,
+        "pitch_engine": pitch_engine,
+    }
+
+
 def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
     """Run audio resolution, normalization, Chordino extraction, key finding, and persistence."""
     song_id = context.job.get("song_id")
@@ -71,7 +309,47 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
     update_song_status(context.settings.db_path, song_id, status="processing")
 
     context.report_progress("resolve_audio", 10)
-    source_path = resolve_audio_source(source_ref, song_dir)
+    fetched_lrc: str | None = None
+    lx_ref = _parse_lx_source_ref(source_ref)
+    if lx_ref is not None:
+        lx_source, track_id = lx_ref
+        title_hint = payload.get("title")
+        downloaded = download_lx_track(
+            lx_source,
+            track_id,
+            settings=context.settings,
+            filename_hint=str(title_hint) if isinstance(title_hint, str) else None,
+            fetch_lyric=True,
+        )
+        ext = downloaded.file_path.suffix.lower() or ".mp3"
+        dest_audio = song_dir / f"source{ext}"
+        if downloaded.file_path.resolve() != dest_audio.resolve():
+            shutil.copy2(downloaded.file_path, dest_audio)
+        source_path = dest_audio
+        if downloaded.lyric_path is not None and downloaded.lyric_path.is_file():
+            raw_fetched = downloaded.lyric_path.read_text(encoding="utf-8")
+            if raw_fetched.strip():
+                fetched_lrc = raw_fetched
+    else:
+        source_path = resolve_audio_source(source_ref, song_dir)
+
+    raw_payload_lrc = payload.get("lrc_text")
+    payload_lrc = (
+        raw_payload_lrc
+        if isinstance(raw_payload_lrc, str) and raw_payload_lrc.strip()
+        else None
+    )
+    effective_lrc = payload_lrc if payload_lrc is not None else fetched_lrc
+    lrc_rel_path: str | None = None
+    if effective_lrc is not None:
+        lrc_rel_path = _save_lyrics_asset(
+            context.settings.db_path,
+            context.settings.data_dir,
+            song_id=song_id,
+            song_dir=song_dir,
+            lrc_text=effective_lrc,
+            source_label="payload" if payload_lrc is not None else "lx_lyric",
+        )
 
     context.report_progress("normalize_audio", 25)
     normalized_wav = normalize_to_wav(
@@ -159,7 +437,7 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
         original_key=key_est.key,
     )
 
-    return {
+    result: dict[str, Any] = {
         "song_id": song_id,
         "original_key": key_est.key,
         "key_confidence": key_confidence,
@@ -168,6 +446,39 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
         "duration_sec": duration_sec,
         "chords_asset": chords_rel_path,
     }
+    if lrc_rel_path is not None:
+        result["lyrics_asset"] = lrc_rel_path
+
+    if payload.get("extract_vocals"):
+        vocal_summary = _run_vocals_and_melody_pipeline(
+            context,
+            song_id=song_id,
+            song_dir=song_dir,
+            audio_path=source_path,
+        )
+        result["vocals_and_melody"] = vocal_summary
+
+    return result
+
+
+def handle_extract_vocals_and_melody(context: JobContext) -> dict[str, Any]:
+    """Run on-demand MDX vocal separation, CREPE pitch tracking, and melody quantization."""
+    song_id = context.job.get("song_id")
+    if not isinstance(song_id, str) or not song_id.strip():
+        raise ValueError("extract_vocals_and_melody job requires a non-empty 'song_id'.")
+
+    song = get_song_detail(context.settings.db_path, song_id)
+    if song is None:
+        raise ValueError(f"Song '{song_id}' not found.")
+
+    audio_path = _resolve_song_audio_for_worker(context.settings, song)
+    song_dir = context.settings.songs_dir / song_id
+    return _run_vocals_and_melody_pipeline(
+        context,
+        song_id=song_id,
+        song_dir=song_dir,
+        audio_path=audio_path,
+    )
 
 
 def _handle_align_vocal_stub(context: JobContext) -> dict[str, Any]:
@@ -198,6 +509,7 @@ def default_handlers() -> dict[str, JobHandler]:
     """Return the default registry of job handlers."""
     return {
         "analyze_audio": handle_analyze_audio,
+        "extract_vocals_and_melody": handle_extract_vocals_and_melody,
         "align_vocal": _handle_align_vocal_stub,
         "export_bundle": _handle_export_bundle_stub,
     }
@@ -261,7 +573,7 @@ class Worker:
         except Exception as exc:
             logger.exception("Job %s (%s) failed", job_id, job_type)
             song_id = job.get("song_id")
-            if song_id:
+            if song_id and job_type == "analyze_audio":
                 try:
                     update_song_status(self.settings.db_path, song_id, status="failed")
                 except Exception:

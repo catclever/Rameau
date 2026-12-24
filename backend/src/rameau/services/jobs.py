@@ -129,6 +129,28 @@ def list_jobs(
         conn.close()
 
 
+def find_active_song_job(
+    db_path: Path,
+    song_id: str,
+    job_type: str,
+) -> dict[str, Any] | None:
+    """Return the newest queued or running job for a song and job_type, or None."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE song_id = ? AND job_type = ? AND status IN ('queued', 'running')
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (song_id, job_type),
+        ).fetchone()
+        return row_to_job(row) if row is not None else None
+    finally:
+        conn.close()
+
+
 def count_jobs_by_status(db_path: Path, status: str) -> int:
     """Return the number of jobs currently in the specified status."""
     conn = connect(db_path)

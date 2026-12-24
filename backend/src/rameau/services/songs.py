@@ -97,6 +97,8 @@ def create_audio_song(
     source_ref: str,
     job_type: str = "analyze_audio",
     song_id: str | None = None,
+    extract_vocals: bool = False,
+    lrc_text: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create a pending audio song and enqueue its analysis job in one atomic transaction."""
     resolved_song_id = song_id or str(uuid.uuid4())
@@ -104,6 +106,14 @@ def create_audio_song(
     clean_title = title.strip()
     clean_artist = artist.strip() or None if artist else None
     clean_ref = source_ref.strip()
+
+    job_payload: dict[str, Any] = {
+        "source_ref": clean_ref,
+        "title": clean_title,
+        "extract_vocals": bool(extract_vocals),
+    }
+    if lrc_text is not None and lrc_text.strip():
+        job_payload["lrc_text"] = lrc_text
 
     conn = connect(db_path)
     try:
@@ -126,7 +136,7 @@ def create_audio_song(
                 db_path,
                 job_type=job_type,
                 song_id=resolved_song_id,
-                payload={"source_ref": clean_ref, "title": clean_title},
+                payload=job_payload,
                 conn=conn,
             )
             return _row_to_song(song_row), job
@@ -271,5 +281,16 @@ def get_song_detail(db_path: Path, song_id: str) -> dict[str, Any] | None:
         detail["assets"] = [_row_to_asset(row) for row in asset_rows]
         detail["jobs"] = [row_to_job(row) for row in job_rows]
         return detail
+    finally:
+        conn.close()
+
+
+def delete_song(db_path: Path, song_id: str) -> bool:
+    """Delete a song record (cascading assets and jobs). Return True if a row was deleted."""
+    conn = connect(db_path)
+    try:
+        with transaction(conn, immediate=True):
+            cur = conn.execute("DELETE FROM songs WHERE id = ?", (song_id,))
+            return cur.rowcount > 0
     finally:
         conn.close()
