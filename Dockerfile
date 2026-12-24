@@ -16,6 +16,7 @@ FROM python:3.11-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
     PATH="/app/backend/.venv/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,7 +33,7 @@ WORKDIR /app/backend
 COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./
 COPY backend/src ./src
 
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra audio
+RUN --mount=type=cache,target=/root/.cache/uv UV_NO_CACHE=0 uv sync --frozen --no-dev --extra audio
 
 # Remove build-only compiler toolchain to shrink image size
 RUN apt-get purge -y --auto-remove build-essential \
