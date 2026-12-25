@@ -327,23 +327,21 @@ export function alignLineSyllablesToNotes(
         starts.push(notes[0].start_sec + (cumStarts[i] / totalSyllables) * span);
       }
     } else {
-      // Map each token's cumulative syllable offset proportionally onto the note timeline.
-      const lastStartSyl = Math.max(1, cumStarts[n - 1]);
+      // Continuous note-span interpolation: treat note k as occupying [k, k + 1]
+      // over [notes[k].start_sec, notes[k].end_sec]. This guarantees strictly monotonic,
+      // collision-free placement AND preserves trailing multi-syllable spans ("piano" = 3).
       for (let i = 0; i < n; i += 1) {
-        const ratio = cumStarts[i] / lastStartSyl;
-        const pos = ratio * (m - 1);
-        if (n <= m) {
-          const noteIdx = Math.min(m - 1, Math.max(0, Math.round(pos)));
-          starts.push(notes[noteIdx].start_sec);
-        } else {
-          const lo = Math.floor(pos);
-          const hi = Math.min(m - 1, lo + 1);
-          const frac = pos - lo;
-          const t =
-            notes[lo].start_sec +
-            frac * (notes[hi].start_sec - notes[lo].start_sec);
-          starts.push(t);
-        }
+        const u = (cumStarts[i] / totalSyllables) * m;
+        const idx = Math.min(m - 1, Math.max(0, Math.floor(u)));
+        const frac = u - idx;
+        const note = notes[idx];
+        const nextOnset = idx + 1 < m ? notes[idx + 1].start_sec : note.end_sec;
+        const noteSpan = Math.max(0.04, Math.min(note.end_sec, nextOnset) - note.start_sec);
+        // Snap lightly to exact note onset when very close (<= 0.22 of a note slot)
+        // provided it stays strictly after the previous token's start.
+        const candidate = frac <= 0.22 ? note.start_sec : note.start_sec + frac * noteSpan;
+        const prevStart = starts.length > 0 ? starts[starts.length - 1] : -Infinity;
+        starts.push(candidate > prevStart + 0.02 ? candidate : note.start_sec + frac * noteSpan);
       }
     }
 
