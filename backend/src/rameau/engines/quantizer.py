@@ -427,7 +427,7 @@ def _split_segment_at_rms_valleys(
     min_seg_dur = 0.34
     min_side_dur = 0.14
     max_valley_to_left_peak = 0.60
-    min_right_peak_to_valley = 1.18
+    min_right_peak_to_valley = 1.12
 
     result: list[list[int]] = []
     split_times: list[float] = []
