@@ -540,6 +540,30 @@ def transpose_chord(chord: str, semitones: int, *, prefer_flats: bool = False) -
     return f"{new_root}{quality}"
 
 
+def parse_chord_root_and_bass(chord: str) -> tuple[int | None, int | None]:
+    """Parse a chord label into `(root_pitch_class, explicit_bass_pitch_class)` in 0..11."""
+    normalized = normalize_chord_label(chord)
+    if normalized == "N":
+        return None, None
+
+    if "/" in normalized:
+        main_part, bass_part = normalized.split("/", 1)
+    else:
+        main_part, bass_part = normalized, None
+
+    match = _CHORD_ROOT_RE.match(main_part)
+    if not match:
+        return None, None
+
+    letter, accidental, _quality = match.groups()
+    root_pc = _NOTE_TO_PC.get(f"{letter.upper()}{accidental}")
+    if root_pc is None:
+        return None, None
+
+    bass_pc = _NOTE_TO_PC.get(bass_part) if bass_part is not None else None
+    return root_pc, bass_pc
+
+
 def is_open_guitar_chord(chord: str) -> bool:
     """Return True if the normalized base chord is a standard open guitar shape."""
     normalized = normalize_chord_label(chord)

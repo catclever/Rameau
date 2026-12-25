@@ -9,6 +9,7 @@ import math
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from rameau.engines.quantizer import NoteEvent
 from rameau.services.music_theory import format_key_name, key_prefers_flats, parse_key_name
@@ -45,6 +46,8 @@ _FLAT_DEGREES: tuple[str, ...] = (
 _LINE_START_TOLERANCE_SEC = 0.12
 _LINE_END_GUARD_SEC = 0.05
 
+JianpuSource = Literal["vocal", "instrumental", "fill", "bass"]
+
 
 @dataclass(frozen=True, slots=True)
 class JianpuNote:
@@ -57,6 +60,7 @@ class JianpuNote:
     octave_shift: int
     beats: float
     text_token: str
+    source: JianpuSource | None = None
 
 
 @dataclass(frozen=True, slots=True)

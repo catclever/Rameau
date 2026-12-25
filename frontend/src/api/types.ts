@@ -233,6 +233,9 @@ export interface InlineChordResponse {
   chord: string;
   original_chord: string;
   timestamp_sec: number;
+  texture?: string | null;
+  texture_label?: string | null;
+  texture_detail?: string | null;
 }
 
 export interface JianpuNoteResponse {
@@ -243,6 +246,7 @@ export interface JianpuNoteResponse {
   octave_shift: number;
   beats: number;
   text_token: string;
+  source?: "vocal" | "instrumental" | "fill" | "bass" | null;
 }
 
 export interface BarlineResponse {
@@ -270,6 +274,9 @@ export interface SheetLineResponse {
   jianpu_notes?: JianpuNoteResponse[];
   instrumental_jianpu_text?: string | null;
   instrumental_jianpu_notes?: JianpuNoteResponse[];
+  lead_jianpu_notes?: JianpuNoteResponse[];
+  fill_jianpu_notes?: JianpuNoteResponse[];
+  bass_jianpu_notes?: JianpuNoteResponse[];
   barlines?: BarlineResponse[];
 }
 
@@ -289,6 +296,9 @@ export interface AlignedChordSheetResponse {
   jianpu_key_header: string | null;
   has_jianpu: boolean;
   has_instrumental_jianpu?: boolean;
+  has_bass_jianpu?: boolean;
+  has_fill_jianpu?: boolean;
+  has_chord_textures?: boolean;
   instrumental_note_count?: number;
   tempo_bpm?: number | null;
   time_signature?: string | null;

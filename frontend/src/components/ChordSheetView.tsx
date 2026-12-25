@@ -137,7 +137,7 @@ function JianpuNoteRibbon({
   isCurrent: boolean;
   isPast: boolean;
   onSeek: (sec: number) => void;
-  variant?: "vocal" | "instrumental";
+  variant?: "vocal" | "instrumental" | "fill" | "bass";
   topClass?: string;
 }) {
   const { hi, lo } = formatOctaveDots(note.octave_shift);
@@ -165,15 +165,36 @@ function JianpuNoteRibbon({
   const colorClasses =
     variant === "instrumental"
       ? isCurrent
-        ? "bg-[#B37422] text-white border-[#B37422] font-bold z-10 shadow-2xs"
+        ? "border-l-2 bg-[#B37422] text-white border-[#B37422] font-bold z-10 shadow-2xs"
         : isPast
-          ? "bg-[#B37422]/25 text-[#B37422] border-[#B37422]/70"
-          : "bg-[#B37422]/12 text-[#B37422]/90 border-[#B37422]/40 hover:bg-[#B37422]/25"
-      : isCurrent
-        ? "bg-patina text-white border-patina font-bold z-10 shadow-2xs"
-        : isPast
-          ? "bg-patina/25 text-patina border-patina/70"
-          : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
+          ? "border-l-2 bg-[#B37422]/25 text-[#B37422] border-[#B37422]/70"
+          : "border-l-2 bg-[#B37422]/12 text-[#B37422]/90 border-[#B37422]/40 hover:bg-[#B37422]/25"
+      : variant === "fill"
+        ? isCurrent
+          ? "border bg-[#B37422] text-white border-[#B37422] font-bold z-10 shadow-2xs"
+          : isPast
+            ? "border border-dashed bg-[#B37422]/20 text-[#B37422] border-[#B37422]/70"
+            : "border border-dashed bg-[#B37422]/10 text-[#B37422]/90 border-[#B37422]/55 hover:bg-[#B37422]/20"
+        : variant === "bass"
+          ? isCurrent
+            ? "border-l-2 bg-[#3B536E] text-white border-[#3B536E] font-bold z-10 shadow-2xs"
+            : isPast
+              ? "border-l-2 bg-[#3B536E]/25 text-[#3B536E] border-[#3B536E]/70"
+              : "border-l-2 bg-[#3B536E]/12 text-[#3B536E]/90 border-[#3B536E]/40 hover:bg-[#3B536E]/25"
+          : isCurrent
+            ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+            : isPast
+              ? "border-l-2 bg-patina/25 text-patina border-patina/70"
+              : "border-l-2 bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
+
+  const rolePrefix =
+    variant === "instrumental"
+      ? "乐器"
+      : variant === "fill"
+        ? "加花"
+        : variant === "bass"
+          ? "贝斯"
+          : "人声";
 
   return (
     <button
@@ -182,12 +203,12 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${variant === "instrumental" ? "伴奏" : "人声"} ${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
+      title={`${rolePrefix} ${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
         left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
       }}
-      className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${colorClasses}`}
+      className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors ${colorClasses}`}
     >
       {/* Traditional printed Jianpu note symbol: hi-dots -> digit -> lo-dots -> underline(s) */}
       <span className="inline-flex items-center shrink-0 leading-none">
@@ -327,8 +348,9 @@ export function ChordSheetView({
   onTriggerExtractInstrumental,
 }: ChordSheetViewProps) {
   const [showChords, setShowChords] = useState(true);
-  const [showJianpu, setShowJianpu] = useState(true);
-  const [showInstrumentalJianpu, setShowInstrumentalJianpu] = useState(true);
+  const [showLeadJianpu, setShowLeadJianpu] = useState(true);
+  const [showFillJianpu, setShowFillJianpu] = useState(true);
+  const [showBassJianpu, setShowBassJianpu] = useState(false);
   const [showLyrics, setShowLyrics] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
   const [layoutMode, setLayoutMode] = useState<SheetLayoutMode>("phrase");
@@ -670,6 +692,26 @@ export function ChordSheetView({
     return null;
   }
 
+  const hasLeadJianpu = Boolean(
+    sheet.has_jianpu ||
+      sheet.has_instrumental_jianpu ||
+      sheet.lines.some((l) => (l.lead_jianpu_notes?.length ?? 0) > 0),
+  );
+  const hasFillJianpu = Boolean(
+    sheet.has_fill_jianpu ||
+      sheet.lines.some((l) => (l.fill_jianpu_notes?.length ?? 0) > 0),
+  );
+  const hasBassJianpu = Boolean(
+    sheet.has_bass_jianpu ||
+      sheet.lines.some((l) => (l.bass_jianpu_notes?.length ?? 0) > 0),
+  );
+  const hasInstrumentalLayer = Boolean(
+    sheet.has_instrumental_jianpu ||
+      sheet.has_bass_jianpu ||
+      sheet.has_chord_textures ||
+      (sheet.instrumental_note_count ?? 0) > 0,
+  );
+
   const renderChordButton = (
     ic: InlineChordResponse,
     keySuffix: string,
@@ -698,7 +740,7 @@ export function ChordSheetView({
             ? `原调 ${ic.original_chord} · 点击查看指法并试听`
             : "悬停或点击查看指法并试听"
         }
-        className={`inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-xs font-bold leading-none transition-colors ${
+        className={`shrink-0 inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-xs font-bold leading-none transition-colors ${
           isActiveChord
             ? "bg-burgundy text-white shadow-2xs"
             : "bg-burgundy-tint/85 text-burgundy hover:bg-burgundy hover:text-white"
@@ -713,26 +755,30 @@ export function ChordSheetView({
     startSec,
     endSec,
     chordBlocks,
-    jianpuNotes,
+    leadJianpuNotes,
+    fillJianpuNotes,
+    bassJianpuNotes,
     jianpuText,
-    instrumentalJianpuNotes,
     instrumentalJianpuText,
     syllables,
     existingBarlines,
     isActive,
     forceShowGrid,
+    isInstrumentalLine = false,
   }: {
     startSec: number;
     endSec: number;
     chordBlocks: MeasureChordBlock[];
-    jianpuNotes: JianpuNoteResponse[];
+    leadJianpuNotes: JianpuNoteResponse[];
+    fillJianpuNotes: JianpuNoteResponse[];
+    bassJianpuNotes: JianpuNoteResponse[];
     jianpuText: string | null;
-    instrumentalJianpuNotes: JianpuNoteResponse[];
     instrumentalJianpuText: string | null;
     syllables: TimedSyllable[];
     existingBarlines?: BarlineResponse[];
     isActive: boolean;
     forceShowGrid: boolean;
+    isInstrumentalLine?: boolean;
   }) => {
     const rowSpan = Math.max(0.01, endSec - startSec);
     const grid = computeMeasureGrid(
@@ -743,25 +789,26 @@ export function ChordSheetView({
       sheet.time_signature,
       existingBarlines,
     );
-    const hasLineVocalJianpu =
-      showJianpu && (jianpuNotes.length > 0 || Boolean(jianpuText));
-    const hasLineInstJianpu =
-      showInstrumentalJianpu &&
-      (instrumentalJianpuNotes.length > 0 || Boolean(instrumentalJianpuText));
+    const visibleFillNotes = showFillJianpu ? fillJianpuNotes : [];
+    const hasLineLeadJianpu =
+      showLeadJianpu &&
+      (leadJianpuNotes.length > 0 ||
+        visibleFillNotes.length > 0 ||
+        Boolean(jianpuText) ||
+        Boolean(instrumentalJianpuText));
     const showChordLane =
       showChords && (chordBlocks.length > 0 || forceShowGrid);
-    const showVocalLane =
-      showJianpu &&
-      (jianpuNotes.length > 0 ||
+    const showLeadLane =
+      showLeadJianpu &&
+      (leadJianpuNotes.length > 0 ||
+        visibleFillNotes.length > 0 ||
         Boolean(jianpuText) ||
-        (forceShowGrid && sheet.has_jianpu));
-    const showInstLane =
-      showInstrumentalJianpu &&
-      (instrumentalJianpuNotes.length > 0 ||
         Boolean(instrumentalJianpuText) ||
-        (forceShowGrid && Boolean(sheet.has_instrumental_jianpu)));
-    const bothJianpuLanesActive = showVocalLane && showInstLane;
-    const showTimelineLanes = showChordLane || showVocalLane || showInstLane;
+        (forceShowGrid && hasLeadJianpu));
+    const showBassLane =
+      showBassJianpu &&
+      (bassJianpuNotes.length > 0 || (forceShowGrid && hasBassJianpu));
+    const showTimelineLanes = showChordLane || showLeadLane;
 
     const { placed: placedSyllables, overflowed: syllablesOverflowed } =
       showLyrics && syllables.length > 0
@@ -773,36 +820,34 @@ export function ChordSheetView({
           )
         : { placed: [], overflowed: false };
 
-    const renderJianpuTrack = (
-      variant: "vocal" | "instrumental",
-      notes: JianpuNoteResponse[],
-      fallbackText: string | null,
-    ) => {
-      const isInst = variant === "instrumental";
-      const laneHeightClass = bothJianpuLanesActive ? "h-[52px]" : "h-11";
-      const topClass = bothJianpuLanesActive
+    const renderUnifiedLeadTrack = () => {
+      const hasInstRelay =
+        isInstrumentalLine ||
+        (leadJianpuNotes.length > 0 &&
+          leadJianpuNotes.every((n) => n.source === "instrumental"));
+      const laneHeightClass = hasInstRelay ? "h-[50px]" : "h-11";
+      const topClass = hasInstRelay
         ? "top-4 bottom-0.5"
         : "top-0.5 bottom-0.5";
-      const trackTag = bothJianpuLanesActive ? (
+      const trackTag = hasInstRelay ? (
         <span
           aria-hidden="true"
-          className={`pointer-events-none absolute left-1 top-0.5 z-20 rounded-sm border px-1 py-[1px] text-[9px] font-semibold leading-none ${
-            isInst
-              ? "border-[#B37422]/30 bg-[#FDF4E6]/95 text-[#B37422]"
-              : "border-patina/30 bg-patina-tint/95 text-patina"
-          }`}
+          className="pointer-events-none absolute left-1 top-0.5 z-20 rounded-sm border border-[#B37422]/30 bg-[#FDF4E6]/95 px-1 py-[1px] text-[9px] font-semibold leading-none text-[#B37422]"
         >
-          {isInst ? "伴奏" : "人声"}
+          乐器
         </span>
       ) : null;
 
-      if (notes.length > 0) {
+      if (leadJianpuNotes.length > 0 || visibleFillNotes.length > 0) {
+        const sortedFills = [...visibleFillNotes].sort(
+          (a, b) => a.start_sec - b.start_sec,
+        );
         return (
           <div
             className={`relative z-[5] ${laneHeightClass} w-full border-y border-stone/35 bg-paper/35`}
           >
             {trackTag}
-            {notes.map((note, idx) => {
+            {leadJianpuNotes.map((note, idx) => {
               const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
               const nWidth = ((note.end_sec - note.start_sec) / rowSpan) * 100;
               const isCur =
@@ -810,9 +855,11 @@ export function ChordSheetView({
                 currentTime >= note.start_sec &&
                 currentTime < note.end_sec;
               const isPast = isActive && currentTime >= note.end_sec;
+              const variant =
+                note.source === "instrumental" ? "instrumental" : "vocal";
               return (
                 <JianpuNoteRibbon
-                  key={`${variant}-jp-${idx}-${note.start_sec}`}
+                  key={`lead-jp-${idx}-${note.start_sec}`}
                   note={note}
                   leftPct={nLeft}
                   widthPct={nWidth}
@@ -824,19 +871,55 @@ export function ChordSheetView({
                 />
               );
             })}
+            {sortedFills.map((note, idx) => {
+              const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
+              const nWidth = ((note.end_sec - note.start_sec) / rowSpan) * 100;
+              const isCur =
+                isActive &&
+                currentTime >= note.start_sec &&
+                currentTime < note.end_sec;
+              const isPast = isActive && currentTime >= note.end_sec;
+              const isFillGroupStart =
+                idx === 0 ||
+                note.start_sec - sortedFills[idx - 1].end_sec > 0.45;
+              return (
+                <span key={`fill-jp-${idx}-${note.start_sec}`}>
+                  {isFillGroupStart && (
+                    <span
+                      aria-hidden="true"
+                      style={{ left: `${Math.max(0, Math.min(nLeft, 95))}%` }}
+                      className="pointer-events-none absolute -top-2 z-20 rounded border border-[#B37422]/45 bg-[#FDF4E6] px-1 py-[0.5px] font-mono text-[8px] font-bold uppercase leading-none text-[#B37422]"
+                    >
+                      Fill
+                    </span>
+                  )}
+                  <JianpuNoteRibbon
+                    note={note}
+                    leftPct={nLeft}
+                    widthPct={nWidth}
+                    isCurrent={isCur}
+                    isPast={isPast}
+                    onSeek={onSeek}
+                    variant="fill"
+                    topClass={topClass}
+                  />
+                </span>
+              );
+            })}
           </div>
         );
       }
 
+      const fallbackText = isInstrumentalLine
+        ? instrumentalJianpuText
+        : jianpuText;
       if (fallbackText) {
         return (
           <div className="relative z-[5]">
             <JianpuRow
               text={fallbackText}
-              variant={variant}
-              trackLabel={
-                bothJianpuLanesActive ? (isInst ? "伴奏" : "人声") : undefined
-              }
+              variant={hasInstRelay ? "instrumental" : "vocal"}
+              trackLabel={hasInstRelay ? "乐器" : undefined}
             />
           </div>
         );
@@ -850,6 +933,66 @@ export function ChordSheetView({
         </div>
       );
     };
+
+    const renderBassTrack = () => (
+      <div className="relative z-[5] h-[50px] w-full border-y border-stone/35 bg-[#EBF0F5]/30">
+        {/* Subtle measure bands & barlines aligned with upper lanes */}
+        {(grid.bands.length > 0 || grid.barlines.length > 0) && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+          >
+            {grid.bands.map((band) =>
+              band.isEven ? (
+                <div
+                  key={`bass-band-${band.barNumber}`}
+                  style={{
+                    left: `${band.leftPct}%`,
+                    width: `${band.widthPct}%`,
+                  }}
+                  className="absolute inset-y-0 bg-stone/18"
+                />
+              ) : null,
+            )}
+            {grid.barlines.map((bar) => (
+              <div
+                key={`bass-bar-${bar.barNumber}-${bar.timeSec.toFixed(3)}`}
+                style={{ left: `${bar.pct}%` }}
+                className="absolute inset-y-0 w-[1px] bg-ink/25"
+              />
+            ))}
+          </div>
+        )}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-1 top-0.5 z-20 rounded-sm border border-[#3B536E]/30 bg-[#EBF0F5]/95 px-1 py-[1px] text-[9px] font-semibold leading-none text-[#3B536E]"
+        >
+          贝斯
+        </span>
+        {bassJianpuNotes.map((note, idx) => {
+          const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
+          const nWidth = ((note.end_sec - note.start_sec) / rowSpan) * 100;
+          const isCur =
+            isActive &&
+            currentTime >= note.start_sec &&
+            currentTime < note.end_sec;
+          const isPast = isActive && currentTime >= note.end_sec;
+          return (
+            <JianpuNoteRibbon
+              key={`bass-jp-${idx}-${note.start_sec}`}
+              note={note}
+              leftPct={nLeft}
+              widthPct={nWidth}
+              isCurrent={isCur}
+              isPast={isPast}
+              onSeek={onSeek}
+              variant="bass"
+              topClass="top-4 bottom-0.5"
+            />
+          );
+        })}
+      </div>
+    );
 
     return (
       <div
@@ -968,7 +1111,7 @@ export function ChordSheetView({
                           ),
                         )}%`,
                       }}
-                      className={`absolute top-0 bottom-0 flex items-center rounded-sm border-l-2 pl-1 pr-0.5 overflow-hidden transition-colors ${
+                      className={`absolute top-0 bottom-0 flex items-center gap-1 rounded-sm border-l-2 pl-1 pr-0.5 overflow-hidden transition-colors ${
                         isCur
                           ? "bg-burgundy/12 border-burgundy"
                           : isPast
@@ -979,21 +1122,26 @@ export function ChordSheetView({
                       }`}
                     >
                       {renderChordButton(block.ic, `tl-${idx}`, isActive)}
+                      {!block.isContinuation &&
+                        block.ic.texture_label &&
+                        block.widthPct >= 11 && (
+                          <span
+                            title={
+                              block.ic.texture_detail ?? block.ic.texture_label
+                            }
+                            className="min-w-0 truncate rounded border border-burgundy/15 bg-panel/90 px-1 py-[1px] text-[9.5px] font-medium leading-none text-muted"
+                          >
+                            {block.ic.texture_label}
+                          </span>
+                        )}
                     </div>
                   );
                 })}
               </div>
             )}
 
-            {/* Proportional Vocal & Instrumental Jianpu Lanes */}
-            {showVocalLane &&
-              renderJianpuTrack("vocal", jianpuNotes, jianpuText)}
-            {showInstLane &&
-              renderJianpuTrack(
-                "instrumental",
-                instrumentalJianpuNotes,
-                instrumentalJianpuText,
-              )}
+            {/* Unified Auto-Relay Lead Melody Jianpu Lane (Vocal + Instrumental + Inline Gap Fills) */}
+            {showLeadLane && renderUnifiedLeadTrack()}
           </div>
         )}
 
@@ -1055,10 +1203,13 @@ export function ChordSheetView({
           )
         )}
 
+        {/* Optional Default-OFF Bassline Jianpu Lane Below Lyrics */}
+        {showBassLane && renderBassTrack()}
+
         {!showTimelineLanes &&
+          !showBassLane &&
           (!showLyrics || placedSyllables.length === 0) &&
-          !hasLineVocalJianpu &&
-          !hasLineInstJianpu && (
+          !hasLineLeadJianpu && (
             <p className="text-xs italic text-muted/75">
               {forceShowGrid ? "（空小节）" : "已隐藏当前图层。"}
             </p>
@@ -1073,13 +1224,24 @@ export function ChordSheetView({
   ) => {
     const lineSpan = Math.max(0.01, line.end_sec - line.start_sec);
     const hasTimedSpan = isAudioSong && line.end_sec > line.start_sec + 0.05;
-    const timedJianpu = line.jianpu_notes ?? [];
-    const timedInstJianpu = line.instrumental_jianpu_notes ?? [];
+    const timedLeadJianpu =
+      line.lead_jianpu_notes ??
+      (line.kind === "lyric"
+        ? (line.jianpu_notes ?? []).map((n) => ({
+            ...n,
+            source: "vocal" as const,
+          }))
+        : (line.instrumental_jianpu_notes ?? []).map((n) => ({
+            ...n,
+            source: "instrumental" as const,
+          })));
+    const timedFillJianpu = line.fill_jianpu_notes ?? [];
+    const timedBassJianpu = line.bass_jianpu_notes ?? [];
     const hasLineVocalJianpu =
-      showJianpu && (timedJianpu.length > 0 || Boolean(line.jianpu_text));
+      showLeadJianpu &&
+      (timedLeadJianpu.length > 0 || Boolean(line.jianpu_text));
     const hasLineInstJianpu =
-      showInstrumentalJianpu &&
-      (timedInstJianpu.length > 0 || Boolean(line.instrumental_jianpu_text));
+      showLeadJianpu && Boolean(line.instrumental_jianpu_text);
 
     // Continuous proportional timeline lanes for audio-backed songs
     if (hasTimedSpan) {
@@ -1115,14 +1277,16 @@ export function ChordSheetView({
         startSec: line.start_sec,
         endSec: line.end_sec,
         chordBlocks,
-        jianpuNotes: timedJianpu,
+        leadJianpuNotes: timedLeadJianpu,
+        fillJianpuNotes: timedFillJianpu,
+        bassJianpuNotes: timedBassJianpu,
         jianpuText: line.jianpu_text,
-        instrumentalJianpuNotes: timedInstJianpu,
         instrumentalJianpuText: line.instrumental_jianpu_text ?? null,
         syllables,
         existingBarlines: line.barlines,
         isActive: isLineActive,
         forceShowGrid: false,
+        isInstrumentalLine: line.kind === "instrumental",
       });
     }
 
@@ -1308,7 +1472,7 @@ export function ChordSheetView({
             和弦
           </button>
 
-          {/* Vocal Jianpu toggle (patina #2F6E62; hover popover + click to extract when missing) */}
+          {/* Unified Auto-Relay Lead Melody Jianpu toggle ('主旋律简谱') */}
           {(() => {
             const isExtractRunning = Boolean(
               extractJob &&
@@ -1320,22 +1484,22 @@ export function ChordSheetView({
                 extractJob?.job_type === "extract_vocals_and_melody",
             );
             const canExtractInline =
-              isAudioSong && !sheet.has_jianpu && Boolean(onTriggerExtractVocals);
+              isAudioSong && !hasLeadJianpu && Boolean(onTriggerExtractVocals);
 
             if (!canExtractInline) {
               return (
                 <button
                   type="button"
-                  aria-pressed={showJianpu}
-                  disabled={!sheet.has_jianpu}
-                  onClick={() => setShowJianpu((v) => !v)}
+                  aria-pressed={showLeadJianpu}
+                  disabled={!hasLeadJianpu}
+                  onClick={() => setShowLeadJianpu((v) => !v)}
                   className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
-                    showJianpu && sheet.has_jianpu
+                    showLeadJianpu && hasLeadJianpu
                       ? "border-patina/40 bg-patina-tint text-patina"
                       : "border-stone bg-paper text-muted hover:text-ink"
                   }`}
                 >
-                  人声简谱
+                  主旋律简谱
                 </button>
               );
             }
@@ -1356,13 +1520,13 @@ export function ChordSheetView({
                     <>
                       <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                       <span className="tabular-nums">
-                        人声简谱 {isVocalExtractRunning && extractJob ? `${extractJob.progress}%` : "…"}
+                        主旋律 {isVocalExtractRunning && extractJob ? `${extractJob.progress}%` : "…"}
                       </span>
                     </>
                   ) : (
                     <>
                       <Sparkles className="h-3 w-3" aria-hidden="true" />
-                      <span>人声简谱 · 提取</span>
+                      <span>主旋律 · 提取</span>
                     </>
                   )}
                 </button>
@@ -1375,7 +1539,7 @@ export function ChordSheetView({
                   {isExtractRunning && extractJob ? (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold text-patina">
-                        正在提取人声与简谱…
+                        正在提取人声与主旋律简谱…
                       </p>
                       <p className="text-[11px] text-muted">
                         {formatJobStageLabel(extractJob.stage)}
@@ -1390,10 +1554,10 @@ export function ChordSheetView({
                   ) : (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold text-ink">
-                        尚未提取人声简谱
+                        尚未提取主旋律简谱
                       </p>
                       <p className="text-[11px] leading-relaxed text-muted">
-                        极速入库仅生成和弦与歌词。点击立即在后台分离人声并提取首调简谱，同时解锁「纯伴奏 / 纯人声」音轨。
+                        极速入库仅生成和弦与歌词。点击立即在后台分离人声并提取首调主旋律简谱，同时解锁「纯伴奏 / 纯人声」音轨。
                       </p>
                       <button
                         type="button"
@@ -1402,7 +1566,7 @@ export function ChordSheetView({
                         className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-patina px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
                       >
                         <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                        {extracting ? "提交中…" : "提取人声与简谱"}
+                        {extracting ? "提交中…" : "提取主旋律简谱"}
                       </button>
                     </div>
                   )}
@@ -1412,9 +1576,25 @@ export function ChordSheetView({
             );
           })()}
 
-          {/* Sibling Instrumental Jianpu toggle (warm amber #B37422) */}
+          {/* Vocal-Gap Fill toggle ('句尾加花', shown when fills exist) */}
+          {hasFillJianpu && (
+            <button
+              type="button"
+              aria-pressed={showFillJianpu}
+              onClick={() => setShowFillJianpu((v) => !v)}
+              title="在唱段间歇/句尾空隙内联显示乐器加花旋律"
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                showFillJianpu
+                  ? "border-[#B37422]/45 bg-[#FDF4E6] text-[#B37422]"
+                  : "border-stone bg-paper text-muted hover:text-ink"
+              }`}
+            >
+              句尾加花
+            </button>
+          )}
+
+          {/* Bassline track toggle ('贝斯线', default OFF) or inline instrumental layer extract */}
           {(() => {
-            const hasInst = Boolean(sheet.has_instrumental_jianpu);
             const isExtractRunning = Boolean(
               extractJob &&
                 (extractJob.status === "queued" ||
@@ -1425,100 +1605,107 @@ export function ChordSheetView({
                 (extractJob?.job_type === "extract_instrumental_melody" ||
                   extractJob?.job_type === "extract_vocals_and_melody"),
             );
-            const canExtractInstInline =
-              isAudioSong && !hasInst && Boolean(onTriggerExtractInstrumental);
 
-            if (!canExtractInstInline) {
+            if (hasBassJianpu) {
               return (
                 <button
                   type="button"
-                  aria-pressed={showInstrumentalJianpu}
-                  disabled={!hasInst}
-                  onClick={() => setShowInstrumentalJianpu((v) => !v)}
-                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
-                    showInstrumentalJianpu && hasInst
-                      ? "border-[#B37422]/45 bg-[#FDF4E6] text-[#B37422]"
+                  aria-pressed={showBassJianpu}
+                  onClick={() => setShowBassJianpu((v) => !v)}
+                  title="显示/隐藏歌词下方的单声部低音贝斯简谱线"
+                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                    showBassJianpu
+                      ? "border-[#3B536E]/45 bg-[#EBF0F5] text-[#3B536E]"
                       : "border-stone bg-paper text-muted hover:text-ink"
                   }`}
                 >
-                  伴奏简谱
+                  贝斯线
                 </button>
               );
             }
 
-            return (
-              <div className="relative group">
-                <button
-                  type="button"
-                  disabled={Boolean(extractingInstrumental || isExtractRunning)}
-                  onClick={() => onTriggerExtractInstrumental?.()}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
-                    isInstExtractRunning || extractingInstrumental
-                      ? "border-[#B37422]/45 bg-[#FDF4E6] text-[#B37422] cursor-wait"
-                      : "border-dashed border-[#B37422]/60 bg-paper text-[#B37422] hover:bg-[#FDF4E6]"
-                  }`}
-                >
-                  {isInstExtractRunning || extractingInstrumental ? (
-                    <>
-                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                      <span className="tabular-nums">
-                        伴奏简谱{" "}
-                        {isInstExtractRunning && extractJob
-                          ? `${extractJob.progress}%`
-                          : "…"}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-3 w-3" aria-hidden="true" />
-                      <span>伴奏简谱 · 提取</span>
-                    </>
-                  )}
-                </button>
-
-                {/* Hover / focus floating popover */}
-                <div
-                  className="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full z-30 pt-2 w-64"
-                >
-                  <div className="rounded-xl border border-stone bg-surface p-3 shadow-lg">
-                    {isExtractRunning && extractJob ? (
-                      <div className="space-y-2">
-                        <p className="text-xs font-semibold text-[#B37422]">
-                          正在提取伴奏主旋律简谱…
-                        </p>
-                        <p className="text-[11px] text-muted">
-                          {formatJobStageLabel(extractJob.stage)}
-                        </p>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
-                          <div
-                            className="h-full bg-[#B37422] transition-all duration-300"
-                            style={{ width: `${extractJob.progress}%` }}
-                          />
-                        </div>
-                      </div>
+            if (
+              isAudioSong &&
+              sheet.has_jianpu &&
+              !hasInstrumentalLayer &&
+              Boolean(onTriggerExtractInstrumental)
+            ) {
+              return (
+                <div className="relative group">
+                  <button
+                    type="button"
+                    disabled={Boolean(extractingInstrumental || isExtractRunning)}
+                    onClick={() => onTriggerExtractInstrumental?.()}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                      isInstExtractRunning || extractingInstrumental
+                        ? "border-[#3B536E]/45 bg-[#EBF0F5] text-[#3B536E] cursor-wait"
+                        : "border-dashed border-[#3B536E]/55 bg-paper text-[#3B536E] hover:bg-[#EBF0F5]"
+                    }`}
+                  >
+                    {isInstExtractRunning || extractingInstrumental ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        <span className="tabular-nums">
+                          伴奏分层{" "}
+                          {isInstExtractRunning && extractJob
+                            ? `${extractJob.progress}%`
+                            : "…"}
+                        </span>
+                      </>
                     ) : (
-                      <div className="space-y-2">
-                        <p className="text-xs font-semibold text-ink">
-                          尚未提取伴奏主旋律简谱
-                        </p>
-                        <p className="text-[11px] leading-relaxed text-muted">
-                          使用 Basic Pitch 识别钢琴 / 吉他 / 前奏间奏复调织体并提取最高声部（Skyline）首调简谱。
-                        </p>
-                        <button
-                          type="button"
-                          disabled={extractingInstrumental}
-                          onClick={() => onTriggerExtractInstrumental?.()}
-                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#B37422] px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
-                        >
-                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                          {extractingInstrumental ? "提交中…" : "提取伴奏简谱"}
-                        </button>
-                      </div>
+                      <>
+                        <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        <span>伴奏分层 · 提取</span>
+                      </>
                     )}
+                  </button>
+
+                  {/* Hover / focus floating popover */}
+                  <div
+                    className="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full z-30 pt-2 w-64"
+                  >
+                    <div className="rounded-xl border border-stone bg-surface p-3 shadow-lg">
+                      {isExtractRunning && extractJob ? (
+                        <div className="space-y-2">
+                          <p className="text-xs font-semibold text-[#3B536E]">
+                            正在提取伴奏分层（前奏/间奏/贝斯/织体）…
+                          </p>
+                          <p className="text-[11px] text-muted">
+                            {formatJobStageLabel(extractJob.stage)}
+                          </p>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
+                            <div
+                              className="h-full bg-[#3B536E] transition-all duration-300"
+                              style={{ width: `${extractJob.progress}%` }}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="text-xs font-semibold text-ink">
+                            尚未提取伴奏织体与贝斯线
+                          </p>
+                          <p className="text-[11px] leading-relaxed text-muted">
+                            使用 Basic Pitch 识别复调伴奏，自动解锁前奏/间奏接力旋律、句尾加花、和弦织体标签与低音贝斯线。
+                          </p>
+                          <button
+                            type="button"
+                            disabled={extractingInstrumental}
+                            onClick={() => onTriggerExtractInstrumental?.()}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#3B536E] px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                            {extractingInstrumental ? "提交中…" : "提取伴奏分层"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
+              );
+            }
+
+            return null;
           })()}
 
           {/* Lyrics toggle (clicking opens LRC dialog when empty) */}
@@ -1844,13 +2031,19 @@ export function ChordSheetView({
                         startSec: row.startSec,
                         endSec: row.endSec,
                         chordBlocks: row.chords,
-                        jianpuNotes: row.jianpuNotes,
+                        leadJianpuNotes: row.leadJianpuNotes,
+                        fillJianpuNotes: row.fillJianpuNotes,
+                        bassJianpuNotes: row.bassJianpuNotes,
                         jianpuText: null,
-                        instrumentalJianpuNotes: row.instrumentalJianpuNotes,
                         instrumentalJianpuText: null,
                         syllables: row.syllables,
                         isActive,
                         forceShowGrid: true,
+                        isInstrumentalLine:
+                          row.labels.some((l) => l.kind === "instrumental") &&
+                          row.leadJianpuNotes.every(
+                            (n) => n.source === "instrumental",
+                          ),
                       })}
                     </div>
                   </div>

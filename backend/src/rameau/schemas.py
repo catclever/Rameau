@@ -346,6 +346,9 @@ class InlineChordResponse(BaseModel):
     chord: str
     original_chord: str
     timestamp_sec: float
+    texture: str | None = None
+    texture_label: str | None = None
+    texture_detail: str | None = None
 
 
 class JianpuNoteResponse(BaseModel):
@@ -358,6 +361,7 @@ class JianpuNoteResponse(BaseModel):
     octave_shift: int
     beats: float
     text_token: str
+    source: Literal["vocal", "instrumental", "fill", "bass"] | None = None
 
 
 class BarlineResponse(BaseModel):
@@ -380,6 +384,9 @@ class SheetLineResponse(BaseModel):
     jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
     instrumental_jianpu_text: str | None = None
     instrumental_jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    lead_jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    fill_jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    bass_jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
     barlines: list[BarlineResponse] = Field(default_factory=list)
 
 
@@ -401,6 +408,9 @@ class AlignedChordSheetResponse(BaseModel):
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
     has_instrumental_jianpu: bool = False
+    has_bass_jianpu: bool = False
+    has_fill_jianpu: bool = False
+    has_chord_textures: bool = False
     instrumental_note_count: int = 0
     tempo_bpm: float | None = None
     time_signature: str | None = None

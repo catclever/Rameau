@@ -32,6 +32,7 @@ from rameau import __version__
 from rameau.config import Settings, get_settings
 from rameau.db import connect, init_db
 from rameau.engines import EngineNotInstalledError
+from rameau.engines.basic_pitch_ext import PolyphonicNote
 from rameau.engines.crepe_pitch import CrepePitchTracker, load_pitch_contour
 from rameau.engines.key_align import KeyAligner, VocalAlignmentResult
 from rameau.engines.quantizer import NoteEvent, segment_pitch_contour
@@ -456,9 +457,24 @@ def _to_jianpu_note_responses(notes: Sequence[Any]) -> list[JianpuNoteResponse]:
             octave_shift=note.octave_shift,
             beats=note.beats,
             text_token=note.text_token,
+            source=getattr(note, "source", None),
         )
         for note in notes
     ]
+
+
+def _parse_polyphonic_notes(raw_notes: Any) -> list[PolyphonicNote]:
+    parsed: list[PolyphonicNote] = []
+    for item in raw_notes or []:
+        parsed.append(
+            PolyphonicNote(
+                start_sec=float(item["start_sec"]),
+                end_sec=float(item["end_sec"]),
+                midi=int(item["midi"]),
+                amplitude=float(item.get("amplitude", 0.8)),
+            )
+        )
+    return parsed
 
 
 def _parse_note_events(raw_notes: Any) -> list[NoteEvent]:
@@ -527,6 +543,9 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                         chord=ic.chord,
                         original_chord=ic.original_chord,
                         timestamp_sec=ic.timestamp_sec,
+                        texture=ic.texture,
+                        texture_label=ic.texture_label,
+                        texture_detail=ic.texture_detail,
                     )
                     for ic in line.chords
                 ],
@@ -536,6 +555,9 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                 instrumental_jianpu_notes=_to_jianpu_note_responses(
                     line.instrumental_jianpu_notes
                 ),
+                lead_jianpu_notes=_to_jianpu_note_responses(line.lead_jianpu_notes),
+                fill_jianpu_notes=_to_jianpu_note_responses(line.fill_jianpu_notes),
+                bass_jianpu_notes=_to_jianpu_note_responses(line.bass_jianpu_notes),
                 barlines=[
                     BarlineResponse(
                         time_sec=bar.time_sec,
@@ -550,6 +572,9 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
         jianpu_key_header=sheet.jianpu_key_header,
         has_jianpu=sheet.has_jianpu,
         has_instrumental_jianpu=sheet.has_instrumental_jianpu,
+        has_bass_jianpu=sheet.has_bass_jianpu,
+        has_fill_jianpu=sheet.has_fill_jianpu,
+        has_chord_textures=sheet.has_chord_textures,
         instrumental_note_count=sheet.instrumental_note_count,
         tempo_bpm=sheet.tempo_bpm,
         time_signature=sheet.time_signature,
@@ -1696,6 +1721,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     melody_notes = None
 
         instrumental_melody_notes: list[NoteEvent] | None = None
+        polyphonic_notes: list[PolyphonicNote] | None = None
         inst_notes_path = _resolve_existing_asset_path(
             cfg, song_id, "instrumental_notes_json"
         )
@@ -1711,8 +1737,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 parsed_inst = _parse_note_events(inst_payload.get("skyline_notes"))
                 if parsed_inst:
                     instrumental_melody_notes = parsed_inst
+                parsed_poly = _parse_polyphonic_notes(inst_payload.get("polyphonic_notes"))
+                if parsed_poly:
+                    polyphonic_notes = parsed_poly
             except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                 instrumental_melody_notes = None
+                polyphonic_notes = None
 
         effective_lyric_offset = 0.0
         if lyric_offset_sec is not None:
@@ -1760,6 +1790,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             line_start_snap_sec=line_start_snap_sec,
             melody_notes=melody_notes,
             instrumental_melody_notes=instrumental_melody_notes,
+            polyphonic_notes=polyphonic_notes,
             tempo_bpm=tempo_bpm,
             beat_offset_sec=beat_offset_sec,
             time_signature=time_signature or "4/4",

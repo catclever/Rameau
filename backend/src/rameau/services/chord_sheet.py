@@ -11,10 +11,16 @@ import math
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from rameau.engines.arrangement import (
+    classify_chord_texture,
+    extract_bassline_notes,
+    extract_vocal_gap_fills,
+)
+from rameau.engines.basic_pitch_ext import PolyphonicNote
 from rameau.engines.chordino import ChordSegment
 from rameau.engines.quantizer import NoteEvent, align_bar_phase_to_chords
 from rameau.services.chordpro import parse_chordpro_header
@@ -113,6 +119,9 @@ class InlineChord:
     chord: str
     original_chord: str
     timestamp_sec: float
+    texture: str | None = None
+    texture_label: str | None = None
+    texture_detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +146,9 @@ class SheetLine:
     jianpu_notes: list[JianpuNote] = field(default_factory=list)
     instrumental_jianpu_text: str | None = None
     instrumental_jianpu_notes: list[JianpuNote] = field(default_factory=list)
+    lead_jianpu_notes: list[JianpuNote] = field(default_factory=list)
+    fill_jianpu_notes: list[JianpuNote] = field(default_factory=list)
+    bass_jianpu_notes: list[JianpuNote] = field(default_factory=list)
     barlines: list[Barline] = field(default_factory=list)
 
 
@@ -159,6 +171,9 @@ class AlignedChordSheet:
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
     has_instrumental_jianpu: bool = False
+    has_bass_jianpu: bool = False
+    has_fill_jianpu: bool = False
+    has_chord_textures: bool = False
     instrumental_note_count: int = 0
     tempo_bpm: float | None = None
     time_signature: str | None = None
@@ -858,10 +873,126 @@ def _attach_barlines(
                 jianpu_notes=line.jianpu_notes,
                 instrumental_jianpu_text=line.instrumental_jianpu_text,
                 instrumental_jianpu_notes=line.instrumental_jianpu_notes,
+                lead_jianpu_notes=line.lead_jianpu_notes,
+                fill_jianpu_notes=line.fill_jianpu_notes,
+                bass_jianpu_notes=line.bass_jianpu_notes,
                 barlines=barlines,
             )
         )
     return out
+
+
+def _resolve_inline_chord_span(
+    ic: InlineChord,
+    line_end_sec: float,
+    timed_chords: Sequence[_TimedChord],
+) -> tuple[float, float]:
+    for tc in timed_chords:
+        if tc.chord == "N":
+            continue
+        if abs(tc.start_sec - ic.timestamp_sec) <= 0.05:
+            return tc.start_sec, max(tc.start_sec + 0.05, tc.end_sec)
+    active = _find_active_chord(timed_chords, ic.timestamp_sec)
+    if active is not None and active[1].chord != "N":
+        tc = active[1]
+        start = max(tc.start_sec, ic.timestamp_sec)
+        return start, max(start + 0.05, tc.end_sec)
+    return ic.timestamp_sec, max(ic.timestamp_sec + 0.05, line_end_sec)
+
+
+def _enrich_lines_with_arrangement(
+    lines: Sequence[SheetLine],
+    *,
+    timed_chords: Sequence[_TimedChord],
+    inst_jianpu_notes: Sequence[JianpuNote] | None,
+    bass_jianpu_notes: Sequence[JianpuNote] | None,
+    polyphonic_notes: Sequence[PolyphonicNote | dict[str, Any]] | None,
+    tempo_bpm: float | None,
+    beat_offset_sec: float | None,
+) -> tuple[list[SheetLine], bool, bool, bool]:
+    eff_tempo = tempo_bpm if tempo_bpm is not None and tempo_bpm > 0.0 else 100.0
+    eff_offset = (
+        float(beat_offset_sec)
+        if beat_offset_sec is not None and math.isfinite(beat_offset_sec)
+        else 0.0
+    )
+    texture_cache: dict[tuple[float, float], Any] = {}
+    enriched: list[SheetLine] = []
+
+    for line in lines:
+        updated_chords: list[InlineChord] = []
+        for ic in line.chords:
+            if polyphonic_notes and ic.chord != "N":
+                span_start, span_end = _resolve_inline_chord_span(
+                    ic, line.end_sec, timed_chords
+                )
+                cache_key = (round(span_start, 3), round(span_end, 3))
+                if cache_key not in texture_cache:
+                    texture_cache[cache_key] = classify_chord_texture(
+                        polyphonic_notes,
+                        span_start,
+                        span_end,
+                        tempo_bpm=eff_tempo,
+                        beat_offset_sec=eff_offset,
+                    )
+                tex = texture_cache[cache_key]
+                if tex is not None:
+                    updated_chords.append(
+                        replace(
+                            ic,
+                            texture=tex.kind,
+                            texture_label=tex.label,
+                            texture_detail=tex.detail,
+                        )
+                    )
+                else:
+                    updated_chords.append(ic)
+            else:
+                updated_chords.append(ic)
+
+        if line.kind == "lyric":
+            lead_notes = [replace(n, source="vocal") for n in line.jianpu_notes]
+            fill_notes = (
+                extract_vocal_gap_fills(
+                    line.start_sec,
+                    line.end_sec,
+                    line.jianpu_notes,
+                    inst_jianpu_notes,
+                    tempo_bpm=eff_tempo,
+                )
+                if line.jianpu_notes and inst_jianpu_notes
+                else []
+            )
+        else:
+            lead_notes = [
+                replace(n, source="instrumental") for n in line.instrumental_jianpu_notes
+            ]
+            fill_notes = []
+
+        if bass_jianpu_notes:
+            sliced_bass, _ = _slice_jianpu_for_span(
+                bass_jianpu_notes, line.start_sec, line.end_sec
+            )
+            bass_notes = [replace(n, source="bass") for n in sliced_bass]
+        else:
+            bass_notes = []
+
+        enriched.append(
+            replace(
+                line,
+                chords=updated_chords,
+                lead_jianpu_notes=lead_notes,
+                fill_jianpu_notes=fill_notes,
+                bass_jianpu_notes=bass_notes,
+            )
+        )
+
+    has_bass = any(bool(ln.bass_jianpu_notes) for ln in enriched)
+    has_fill = any(bool(ln.fill_jianpu_notes) for ln in enriched)
+    has_textures = any(
+        ic.texture is not None for ln in enriched for ic in ln.chords
+    )
+    return enriched, has_bass, has_fill, has_textures
 
 
 def align_chords_and_lyrics(
@@ -878,6 +1009,8 @@ def align_chords_and_lyrics(
     min_chord_duration_sec: float = 0.15,
     melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
     instrumental_melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
+    polyphonic_notes: Sequence[PolyphonicNote | dict[str, Any]] | None = None,
+    bass_melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
     tempo_bpm: float | None = None,
     beat_offset_sec: float | None = None,
     time_signature: str | None = "4/4",
@@ -1001,6 +1134,23 @@ def align_chords_and_lyrics(
             beats_per_bar=_parse_beats_per_bar(resolved_time_sig),
         )
 
+    effective_bass_notes: Sequence[NoteEvent | JianpuNote] | None = bass_melody_notes
+    if effective_bass_notes is None and polyphonic_notes:
+        effective_bass_notes = extract_bassline_notes(
+            polyphonic_notes,
+            timed_chords,
+            tempo_bpm=resolved_tempo_bpm if resolved_tempo_bpm is not None else 100.0,
+            beat_offset_sec=resolved_beat_offset if resolved_beat_offset is not None else 0.0,
+            grid_subdivision=16,
+        )
+    bass_jianpu_notes_all, bass_key_header, _has_bass_raw = _prepare_sheet_jianpu(
+        effective_bass_notes,
+        original_key=clean_orig_key,
+        target_key=target_key,
+        tempo_bpm=tempo_bpm,
+    )
+    effective_jianpu_key_header = effective_jianpu_key_header or bass_key_header
+
     if not sung_lines:
         non_n = [c for c in timed_chords if c.chord != "N"]
         chart_lines: list[SheetLine] = []
@@ -1022,6 +1172,17 @@ def align_chords_and_lyrics(
             beat_offset_sec=resolved_beat_offset,
             time_signature=resolved_time_sig,
         )
+        chart_lines, has_bass_jianpu, has_fill_jianpu, has_chord_textures = (
+            _enrich_lines_with_arrangement(
+                chart_lines,
+                timed_chords=timed_chords,
+                inst_jianpu_notes=inst_jianpu_notes,
+                bass_jianpu_notes=bass_jianpu_notes_all,
+                polyphonic_notes=polyphonic_notes,
+                tempo_bpm=resolved_tempo_bpm,
+                beat_offset_sec=resolved_beat_offset,
+            )
+        )
         return AlignedChordSheet(
             title=clean_title,
             artist=clean_artist,
@@ -1038,6 +1199,9 @@ def align_chords_and_lyrics(
             jianpu_key_header=effective_jianpu_key_header,
             has_jianpu=has_jianpu,
             has_instrumental_jianpu=has_instrumental_jianpu,
+            has_bass_jianpu=has_bass_jianpu,
+            has_fill_jianpu=has_fill_jianpu,
+            has_chord_textures=has_chord_textures,
             instrumental_note_count=instrumental_note_count,
             tempo_bpm=resolved_tempo_bpm,
             time_signature=resolved_time_sig,
@@ -1311,6 +1475,17 @@ def align_chords_and_lyrics(
         beat_offset_sec=resolved_beat_offset,
         time_signature=resolved_time_sig,
     )
+    sheet_lines, has_bass_jianpu, has_fill_jianpu, has_chord_textures = (
+        _enrich_lines_with_arrangement(
+            sheet_lines,
+            timed_chords=timed_chords,
+            inst_jianpu_notes=inst_jianpu_notes,
+            bass_jianpu_notes=bass_jianpu_notes_all,
+            polyphonic_notes=polyphonic_notes,
+            tempo_bpm=resolved_tempo_bpm,
+            beat_offset_sec=resolved_beat_offset,
+        )
+    )
 
     return AlignedChordSheet(
         title=clean_title,
@@ -1328,6 +1503,9 @@ def align_chords_and_lyrics(
         jianpu_key_header=effective_jianpu_key_header,
         has_jianpu=has_jianpu,
         has_instrumental_jianpu=has_instrumental_jianpu,
+        has_bass_jianpu=has_bass_jianpu,
+        has_fill_jianpu=has_fill_jianpu,
+        has_chord_textures=has_chord_textures,
         instrumental_note_count=instrumental_note_count,
         tempo_bpm=resolved_tempo_bpm,
         time_signature=resolved_time_sig,
