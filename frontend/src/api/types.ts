@@ -234,6 +234,16 @@ export interface InlineChordResponse {
   timestamp_sec: number;
 }
 
+export interface JianpuNoteResponse {
+  start_sec: number;
+  end_sec: number;
+  midi: number;
+  degree: string;
+  octave_shift: number;
+  beats: number;
+  text_token: string;
+}
+
 export interface SheetLineResponse {
   kind: "lyric" | "instrumental";
   label: string | null;
@@ -242,6 +252,7 @@ export interface SheetLineResponse {
   text: string;
   chords: InlineChordResponse[];
   jianpu_text: string | null;
+  jianpu_notes?: JianpuNoteResponse[];
 }
 
 export interface AlignedChordSheetResponse {

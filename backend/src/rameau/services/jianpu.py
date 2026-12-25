@@ -244,15 +244,24 @@ def render_jianpu_text(score: JianpuScore, *, bars_per_line: int = 4) -> str:
     return "\n".join(rows)
 
 
+def filter_line_jianpu_notes(
+    notes: Sequence[JianpuNote],
+    start_sec: float,
+    end_sec: float,
+) -> list[JianpuNote]:
+    """Return timed JianpuNote items starting in `[start_sec - 0.12, end_sec - 0.05)`."""
+    lo = float(start_sec) - _LINE_START_TOLERANCE_SEC
+    hi = float(end_sec) - _LINE_END_GUARD_SEC
+    return [note for note in notes if lo <= note.start_sec < hi]
+
+
 def format_line_jianpu(
     notes: Sequence[JianpuNote],
     start_sec: float,
     end_sec: float,
 ) -> str | None:
     """Return space-joined Jianpu tokens starting in `[start_sec - 0.12, end_sec - 0.05)`."""
-    lo = float(start_sec) - _LINE_START_TOLERANCE_SEC
-    hi = float(end_sec) - _LINE_END_GUARD_SEC
-    matched = [note.text_token for note in notes if lo <= note.start_sec < hi]
+    matched = filter_line_jianpu_notes(notes, start_sec, end_sec)
     if not matched:
         return None
-    return " ".join(matched)
+    return " ".join(note.text_token for note in matched)

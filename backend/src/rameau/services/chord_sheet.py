@@ -10,7 +10,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from rameau.engines.chordino import ChordSegment
@@ -18,7 +18,7 @@ from rameau.engines.quantizer import NoteEvent
 from rameau.services.chordpro import parse_chordpro_header
 from rameau.services.jianpu import (
     JianpuNote,
-    format_line_jianpu,
+    filter_line_jianpu_notes,
     notes_to_jianpu,
     resolve_jianpu_tonic,
 )
@@ -124,6 +124,7 @@ class SheetLine:
     text: str
     chords: list[InlineChord]
     jianpu_text: str | None = None
+    jianpu_notes: list[JianpuNote] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,11 +430,12 @@ def _make_instrumental_line(
         )
         for idx, c in enumerate(chords)
     ]
-    jianpu_text = (
-        format_line_jianpu(jianpu_notes, start_sec, end_sec)
+    line_notes = (
+        filter_line_jianpu_notes(jianpu_notes, start_sec, end_sec)
         if jianpu_notes is not None
-        else None
+        else []
     )
+    jianpu_text = " ".join(n.text_token for n in line_notes) if line_notes else None
     return SheetLine(
         kind="instrumental",
         label=label,
@@ -442,6 +444,7 @@ def _make_instrumental_line(
         text="",
         chords=inline,
         jianpu_text=jianpu_text,
+        jianpu_notes=line_notes,
     )
 
 
@@ -718,11 +721,12 @@ def align_chords_and_lyrics(
                 )
             )
 
-        line_jianpu = (
-            format_line_jianpu(jianpu_notes, t_start, t_end)
+        line_notes = (
+            filter_line_jianpu_notes(jianpu_notes, t_start, t_end)
             if jianpu_notes is not None
-            else None
+            else []
         )
+        line_jianpu = " ".join(n.text_token for n in line_notes) if line_notes else None
         sheet_lines.append(
             SheetLine(
                 kind="lyric",
@@ -732,6 +736,7 @@ def align_chords_and_lyrics(
                 text=text,
                 chords=inline_chords,
                 jianpu_text=line_jianpu,
+                jianpu_notes=line_notes,
             )
         )
 

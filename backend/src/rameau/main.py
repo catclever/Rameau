@@ -436,6 +436,18 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                     for ic in line.chords
                 ],
                 jianpu_text=line.jianpu_text,
+                jianpu_notes=[
+                    JianpuNoteResponse(
+                        start_sec=note.start_sec,
+                        end_sec=note.end_sec,
+                        midi=note.midi,
+                        degree=note.degree,
+                        octave_shift=note.octave_shift,
+                        beats=note.beats,
+                        text_token=note.text_token,
+                    )
+                    for note in line.jianpu_notes
+                ],
             )
             for line in sheet.lines
         ],

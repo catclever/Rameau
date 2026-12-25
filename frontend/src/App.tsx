@@ -305,6 +305,11 @@ export function App() {
     setSheetRefreshNonce((n) => n + 1);
   }, [songDetail]);
 
+  const handlePlayStateChange = useCallback((playing: boolean) => {
+    setIsPlaying(playing);
+    if (playing) setStopPreviewNonce((n) => n + 1);
+  }, []);
+
   const handleSeek = useCallback((sec: number) => {
     seekNonceRef.current += 1;
     setSeekTrigger({ sec, nonce: seekNonceRef.current });
@@ -515,10 +520,7 @@ export function App() {
             seekTrigger={seekTrigger}
             pauseNonce={pauseMainNonce}
             onTimeUpdate={setCurrentTime}
-            onPlayStateChange={(playing) => {
-              setIsPlaying(playing);
-              if (playing) setStopPreviewNonce((n) => n + 1);
-            }}
+            onPlayStateChange={handlePlayStateChange}
             onAnnounce={announce}
           />
         )}

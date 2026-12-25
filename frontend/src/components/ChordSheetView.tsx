@@ -16,6 +16,7 @@ import {
 import type {
   AlignedChordSheetResponse,
   InlineChordResponse,
+  JianpuNoteResponse,
   JobResponse,
   SheetFormat,
   SheetLineResponse,
@@ -81,6 +82,67 @@ function JianpuTokenSpan({ token }: { token: string }) {
         </span>
       )}
     </span>
+  );
+}
+
+function formatOctaveDots(octaveShift: number): { hi: number; lo: number } {
+  return {
+    hi: octaveShift > 0 ? Math.min(2, octaveShift) : 0,
+    lo: octaveShift < 0 ? Math.min(2, Math.abs(octaveShift)) : 0,
+  };
+}
+
+function JianpuNoteRibbon({
+  note,
+  leftPct,
+  widthPct,
+  isCurrent,
+  isPast,
+  onSeek,
+}: {
+  note: JianpuNoteResponse;
+  leftPct: number;
+  widthPct: number;
+  isCurrent: boolean;
+  isPast: boolean;
+  onSeek: (sec: number) => void;
+}) {
+  const { hi, lo } = formatOctaveDots(note.octave_shift);
+  const clampedWidth = Math.max(2.4, Math.min(widthPct, 100 - leftPct));
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onSeek(note.start_sec);
+      }}
+      title={`${note.text_token} · ${(note.end_sec - note.start_sec).toFixed(2)}s (${note.beats} 拍)`}
+      style={{
+        left: `${Math.max(0, Math.min(leftPct, 98))}%`,
+        width: `${clampedWidth}%`,
+      }}
+      className={`absolute top-1 bottom-1 flex items-center rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${
+        isCurrent
+          ? "bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+          : isPast
+            ? "bg-patina/25 text-patina border-patina/70"
+            : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25"
+      }`}
+    >
+      <span className="inline-flex items-center leading-none whitespace-nowrap">
+        {hi > 0 && (
+          <sup className="mr-[1px] text-[9px] leading-none">
+            {"·".repeat(hi)}
+          </sup>
+        )}
+        <span>{note.degree}</span>
+        {lo > 0 && (
+          <sub className="ml-[1px] text-[9px] leading-none">
+            {"·".repeat(lo)}
+          </sub>
+        )}
+      </span>
+    </button>
   );
 }
 
@@ -415,7 +477,115 @@ export function ChordSheetView({
     line: SheetLineResponse,
     isLineActive: boolean,
   ) => {
-    const hasLineJianpu = showJianpu && Boolean(line.jianpu_text);
+    const lineSpan = Math.max(0.01, line.end_sec - line.start_sec);
+    const hasTimedSpan = isAudioSong && line.end_sec > line.start_sec + 0.05;
+    const timedJianpu = line.jianpu_notes ?? [];
+    const hasLineJianpu =
+      showJianpu && (timedJianpu.length > 0 || Boolean(line.jianpu_text));
+
+    // Continuous proportional timeline lanes for audio-backed songs
+    if (hasTimedSpan) {
+      const orderedChords = [...line.chords].sort(
+        (a, b) => a.timestamp_sec - b.timestamp_sec,
+      );
+      const chordBlocks = orderedChords.map((ic, idx) => {
+        const start = Math.max(line.start_sec, ic.timestamp_sec);
+        const nextStart =
+          idx + 1 < orderedChords.length
+            ? orderedChords[idx + 1].timestamp_sec
+            : line.end_sec;
+        const end = Math.max(start + 0.12, Math.min(line.end_sec, nextStart));
+        return {
+          ic,
+          start,
+          end,
+          leftPct: ((start - line.start_sec) / lineSpan) * 100,
+          widthPct: ((end - start) / lineSpan) * 100,
+          isCurrent:
+            isLineActive && currentTime >= start && currentTime < end,
+          isPast: isLineActive && currentTime >= end,
+        };
+      });
+
+      return (
+        <div
+          className="relative space-y-1.5 py-0.5 select-none"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const ratio = Math.max(
+              0,
+              Math.min(1, (e.clientX - rect.left) / rect.width),
+            );
+            onSeek(line.start_sec + ratio * lineSpan);
+          }}
+        >
+          {/* Proportional Chord Duration Lane */}
+          {showChords && chordBlocks.length > 0 && (
+            <div className="relative h-7 w-full">
+              {chordBlocks.map((block, idx) => (
+                <div
+                  key={`cblk-${idx}-${block.ic.chord}`}
+                  style={{
+                    left: `${Math.max(0, Math.min(block.leftPct, 98))}%`,
+                    width: `${Math.max(4, Math.min(block.widthPct, 100 - Math.max(0, block.leftPct)))}%`,
+                  }}
+                  className={`absolute top-0 bottom-0 flex items-center rounded-sm border-l-2 pl-1 pr-0.5 overflow-hidden transition-colors ${
+                    block.isCurrent
+                      ? "bg-burgundy/12 border-burgundy"
+                      : block.isPast
+                        ? "bg-burgundy/5 border-burgundy/40"
+                        : "bg-panel/45 border-stone hover:bg-burgundy/8"
+                  }`}
+                >
+                  {renderChordButton(block.ic, `tl-${idx}`, isLineActive)}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Proportional Jianpu Note Duration Lane */}
+          {hasLineJianpu &&
+            (timedJianpu.length > 0 ? (
+              <div className="relative h-8 w-full border-y border-stone/35 bg-paper/45">
+                {timedJianpu.map((note, idx) => {
+                  const nLeft = ((note.start_sec - line.start_sec) / lineSpan) * 100;
+                  const nWidth = ((note.end_sec - note.start_sec) / lineSpan) * 100;
+                  const isCur =
+                    isLineActive &&
+                    currentTime >= note.start_sec &&
+                    currentTime < note.end_sec;
+                  const isPast = isLineActive && currentTime >= note.end_sec;
+                  return (
+                    <JianpuNoteRibbon
+                      key={`jp-${idx}-${note.start_sec}`}
+                      note={note}
+                      leftPct={nLeft}
+                      widthPct={nWidth}
+                      isCurrent={isCur}
+                      isPast={isPast}
+                      onSeek={onSeek}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              line.jianpu_text && <JianpuRow text={line.jianpu_text} />
+            ))}
+
+          {/* Clean Lyric Line */}
+          {showLyrics && line.kind === "lyric" && line.text && (
+            <p
+              className={`text-[15.5px] leading-relaxed tracking-wide transition-colors ${
+                isLineActive ? "text-ink font-medium" : "text-ink/85"
+              }`}
+            >
+              {line.text}
+            </p>
+          )}
+        </div>
+      );
+    }
 
     if (line.kind === "instrumental") {
       return (
@@ -812,79 +982,93 @@ export function ChordSheetView({
         )}
       </div>
 
-      {/* Sheet Lines */}
-      <div className="space-y-2.5">
+      {/* Continuous Non-Card Editorial Score Surface */}
+      <div className="rounded-2xl border border-stone/75 bg-surface/95 shadow-2xs overflow-hidden">
         {sheet.lines.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-stone bg-surface p-8 text-center text-sm text-muted">
+          <div className="p-8 text-center text-sm text-muted">
             暂无可展示的曲谱行。
           </div>
         ) : (
-          sheet.lines.map((line, idx) => {
-            const isActive = idx === activeLineIndex;
-            return (
-              <div
-                key={`${idx}-${line.start_sec}`}
-                ref={isActive ? activeLineRef : undefined}
-                onClick={() => {
-                  if (isAudioSong) {
-                    onSeek(line.start_sec);
-                  }
-                }}
-                className={`group relative rounded-xl border px-4 py-3 transition-colors ${
-                  isAudioSong ? "cursor-pointer" : ""
-                } ${
-                  isActive
-                    ? "border-burgundy/60 bg-burgundy-tint/45 shadow-xs"
-                    : "border-stone/75 bg-surface hover:border-stone hover:bg-surface"
-                }`}
-              >
-                {isActive && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute left-0 top-2.5 bottom-2.5 w-1 rounded-r bg-burgundy"
-                  />
-                )}
+          <div className="divide-y divide-stone/45">
+            {sheet.lines.map((line, idx) => {
+              const isActive = idx === activeLineIndex;
+              const lineSpan = Math.max(0.01, line.end_sec - line.start_sec);
+              const showPlayhead =
+                isActive && isAudioSong && line.end_sec > line.start_sec + 0.05;
+              const playheadPct = showPlayhead
+                ? Math.max(
+                    0,
+                    Math.min(100, ((currentTime - line.start_sec) / lineSpan) * 100),
+                  )
+                : 0;
 
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    {(line.label || line.kind === "instrumental") && (
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                            line.kind === "instrumental"
-                              ? "bg-panel text-muted border border-stone"
-                              : "bg-burgundy-tint text-burgundy"
-                          }`}
-                        >
-                          {line.label || "Instrumental"}
-                        </span>
-                      </div>
+              return (
+                <div
+                  key={`${idx}-${line.start_sec}`}
+                  ref={isActive ? activeLineRef : undefined}
+                  className={`group relative px-4 lg:px-5 py-3 transition-colors ${
+                    isActive ? "bg-burgundy/[0.035]" : "hover:bg-paper/70"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    {/* Left Timestamp Gutter */}
+                    {isAudioSong && (
+                      <button
+                        type="button"
+                        onClick={() => onSeek(line.start_sec)}
+                        aria-label={`从 ${formatDuration(line.start_sec)} 开始播放`}
+                        className={`mt-0.5 w-11 shrink-0 rounded py-0.5 text-left font-mono text-[11px] tabular-nums transition-colors ${
+                          isActive
+                            ? "text-burgundy font-bold"
+                            : "text-muted/75 hover:text-ink"
+                        }`}
+                      >
+                        {formatDuration(line.start_sec)}
+                      </button>
                     )}
 
-                    {renderLineContent(line, isActive)}
-                  </div>
+                    {/* Timeline Lane + Playhead Locator */}
+                    <div className="relative min-w-0 flex-1 space-y-1">
+                      {showPlayhead && (
+                        <>
+                          {/* Played wash */}
+                          <div
+                            aria-hidden="true"
+                            style={{ width: `${playheadPct}%` }}
+                            className="pointer-events-none absolute inset-y-0 left-0 bg-burgundy/[0.05]"
+                          />
+                          {/* Advancing vertical playhead cursor */}
+                          <div
+                            aria-hidden="true"
+                            style={{ left: `${playheadPct}%` }}
+                            className="pointer-events-none absolute -top-1 -bottom-1 z-20 w-[2px] bg-burgundy shadow-[0_0_6px_rgba(114,47,55,0.45)]"
+                          >
+                            <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 rounded-[1px] bg-burgundy" />
+                          </div>
+                        </>
+                      )}
 
-                  {isAudioSong && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSeek(line.start_sec);
-                      }}
-                      aria-label={`从 ${formatDuration(line.start_sec)} 开始播放`}
-                      className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
-                        isActive
-                          ? "bg-burgundy/10 text-burgundy font-semibold"
-                          : "text-muted/75 hover:bg-panel hover:text-ink"
-                      }`}
-                    >
-                      {formatDuration(line.start_sec)}
-                    </button>
-                  )}
+                      {(line.label || line.kind === "instrumental") && (
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                              line.kind === "instrumental"
+                                ? "bg-panel text-muted"
+                                : "bg-burgundy-tint text-burgundy"
+                            }`}
+                          >
+                            {line.label || "Instrumental"}
+                          </span>
+                        </div>
+                      )}
+
+                      {renderLineContent(line, isActive)}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            );
-          })
+              );
+            })}
+          </div>
         )}
       </div>
 

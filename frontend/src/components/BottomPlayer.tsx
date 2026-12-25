@@ -47,13 +47,19 @@ export function BottomPlayer({
     rate: number;
   } | null>(null);
   const lastHandledSeekNonceRef = useRef<number>(seekTrigger?.nonce ?? 0);
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  const onPlayStateChangeRef = useRef(onPlayStateChange);
+  useEffect(() => {
+    onTimeUpdateRef.current = onTimeUpdate;
+    onPlayStateChangeRef.current = onPlayStateChange;
+  });
 
   const hasVocalsStem = Boolean(getSongAsset(songDetail, "stem_vocals"));
   const hasInstrumentalStem = Boolean(
     getSongAsset(songDetail, "stem_instrumental"),
   );
 
-  // Reset player state when switching to a different song
+  // Reset player state ONLY when switching to a different song
   useEffect(() => {
     setStem("mix");
     setLoopA(null);
@@ -62,10 +68,36 @@ export function BottomPlayer({
     setAudioError(null);
     pendingRestoreRef.current = null;
     lastHandledSeekNonceRef.current = seekTrigger?.nonce ?? 0;
-    onTimeUpdate(0);
-    onPlayStateChange(false);
+    onTimeUpdateRef.current(0);
+    onPlayStateChangeRef.current(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [songDetail.id, onPlayStateChange, onTimeUpdate]);
+  }, [songDetail.id]);
+
+  // Smooth 60fps playhead updates while playing (HTML5 timeupdate only fires ~4Hz)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      const el = audioRef.current;
+      if (el && !el.paused) {
+        const t = el.currentTime;
+        if (
+          loopA !== null &&
+          loopB !== null &&
+          loopB > loopA + 0.2 &&
+          t >= loopB
+        ) {
+          el.currentTime = loopA;
+          onTimeUpdateRef.current(loopA);
+        } else {
+          onTimeUpdateRef.current(t);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlaying, loopA, loopB]);
 
   const audioSrc =
     stem === "mix"

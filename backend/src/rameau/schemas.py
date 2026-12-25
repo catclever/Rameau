@@ -321,6 +321,18 @@ class InlineChordResponse(BaseModel):
     timestamp_sec: float
 
 
+class JianpuNoteResponse(BaseModel):
+    """Single quantized melody note in Movable-Do Jianpu notation."""
+
+    start_sec: float
+    end_sec: float
+    midi: int
+    degree: str
+    octave_shift: int
+    beats: float
+    text_token: str
+
+
 class SheetLineResponse(BaseModel):
     """Single row of an aligned chord sheet."""
 
@@ -331,6 +343,7 @@ class SheetLineResponse(BaseModel):
     text: str
     chords: list[InlineChordResponse] = Field(default_factory=list)
     jianpu_text: str | None = None
+    jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
 
 
 class AlignedChordSheetResponse(BaseModel):
@@ -350,18 +363,6 @@ class AlignedChordSheetResponse(BaseModel):
     has_lyrics: bool = False
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
-
-
-class JianpuNoteResponse(BaseModel):
-    """Single quantized melody note in Movable-Do Jianpu notation."""
-
-    start_sec: float
-    end_sec: float
-    midi: int
-    degree: str
-    octave_shift: int
-    beats: float
-    text_token: str
 
 
 class JianpuExtractResponse(BaseModel):
