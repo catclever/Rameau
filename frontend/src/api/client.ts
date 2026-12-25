@@ -17,6 +17,7 @@ import type {
   SongDetailResponse,
   SongResponse,
   StemName,
+  TrackCandidateResponse,
   TrackSearchResponse,
   VocalAlignmentResponse,
   VoicingInstrument,
@@ -249,6 +250,27 @@ export async function searchSongs(
     limit: String(limit),
   });
   return requestJson<TrackSearchResponse>(`/search/songs?${params.toString()}`);
+}
+
+export function getMusicPreviewUrl(
+  candidate: TrackCandidateResponse,
+  quality = "128k",
+): string | null {
+  if (candidate.source === "youtube") {
+    if (!candidate.url) return null;
+    const params = new URLSearchParams({
+      source: "youtube",
+      url: candidate.url,
+    });
+    return `${API_BASE}/music/preview?${params.toString()}`;
+  }
+  const lx = candidate.lx_source ?? (candidate.source === "qq" ? "tx" : "wy");
+  const params = new URLSearchParams({
+    source: lx,
+    song_id: candidate.track_id,
+    quality,
+  });
+  return `${API_BASE}/music/preview?${params.toString()}`;
 }
 
 export async function listJobs(options?: {

@@ -58,6 +58,8 @@ export function App() {
     nonce: number;
   } | null>(null);
   const seekNonceRef = useRef(0);
+  const [pauseMainNonce, setPauseMainNonce] = useState(0);
+  const [stopPreviewNonce, setStopPreviewNonce] = useState(0);
 
   // Active background jobs tracked by song_id
   const [activeJobsBySongId, setActiveJobsBySongId] = useState<
@@ -343,6 +345,8 @@ export function App() {
         onOpenStandaloneStudio={() => setStandaloneStudio(true)}
         isStandaloneStudio={standaloneStudio}
         onAnnounce={announce}
+        onPreviewStart={() => setPauseMainNonce((n) => n + 1)}
+        stopPreviewNonce={stopPreviewNonce}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -506,8 +510,12 @@ export function App() {
             currentTime={currentTime}
             isPlaying={isPlaying}
             seekTrigger={seekTrigger}
+            pauseNonce={pauseMainNonce}
             onTimeUpdate={setCurrentTime}
-            onPlayStateChange={setIsPlaying}
+            onPlayStateChange={(playing) => {
+              setIsPlaying(playing);
+              if (playing) setStopPreviewNonce((n) => n + 1);
+            }}
             onAnnounce={announce}
           />
         )}

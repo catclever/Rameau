@@ -9,6 +9,7 @@ interface BottomPlayerProps {
   currentTime: number;
   isPlaying: boolean;
   seekTrigger: { sec: number; nonce: number } | null;
+  pauseNonce?: number;
   onTimeUpdate: (sec: number) => void;
   onPlayStateChange: (playing: boolean) => void;
   onAnnounce: (msg: string) => void;
@@ -21,6 +22,7 @@ export function BottomPlayer({
   currentTime,
   isPlaying,
   seekTrigger,
+  pauseNonce,
   onTimeUpdate,
   onPlayStateChange,
   onAnnounce,
@@ -69,6 +71,14 @@ export function BottomPlayer({
     stem === "mix"
       ? getSongAudioUrl(songDetail.id)
       : getSongStemUrl(songDetail.id, stem);
+
+  // Pause main player when another audio source (e.g. search preview) starts
+  useEffect(() => {
+    if (!pauseNonce || !audioRef.current) return;
+    if (!audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+  }, [pauseNonce]);
 
   // Handle external seek requests (e.g. clicking a line or chord in ChordSheetView)
   useEffect(() => {

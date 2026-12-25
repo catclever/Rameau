@@ -633,3 +633,70 @@ def test_api_music_resolve_download_and_lyric_endpoints(
             client.get("/api/v1/music/lyric", params={"source": "tx", "song_id": "1"}).status_code
             == 502
         )
+
+
+def test_api_music_preview_streams_range_without_leaking_signed_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(_make_settings(tmp_path))
+    secret_url = "http://cdn.test/song.mp3?vkey=SUPER_SECRET_VKEY"
+    captured_req_headers: list[dict[str, str]] = []
+
+    class _FakeStreamResponse:
+        status = 206
+
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._offset = 0
+            self.headers = {
+                "Content-Type": "audio/mpeg",
+                "Content-Length": str(len(payload)),
+                "Content-Range": f"bytes 0-{len(payload) - 1}/1024",
+                "Accept-Ranges": "bytes",
+            }
+            self.closed = False
+
+        def read(self, size: int = -1) -> bytes:
+            if self._offset >= len(self._payload):
+                return b""
+            if size < 0:
+                chunk = self._payload[self._offset :]
+            else:
+                chunk = self._payload[self._offset : self._offset + size]
+            self._offset += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 15.0) -> Any:
+        if "/url?" in req.full_url:
+            assert "quality=128k" in req.full_url
+            return _json_response({"code": 200, "url": secret_url, "quality": "128k"})
+        assert req.full_url == secret_url
+        captured_req_headers.append(dict(req.header_items()))
+        return _FakeStreamResponse(b"ID3PREVIEW")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    with TestClient(app) as client:
+        # Missing song_id for LX source -> 422
+        assert client.get("/api/v1/music/preview", params={"source": "tx"}).status_code == 422
+        # Missing url for YouTube source -> 422
+        assert (
+            client.get("/api/v1/music/preview", params={"source": "youtube"}).status_code == 422
+        )
+
+        resp = client.get(
+            "/api/v1/music/preview",
+            params={"source": "tx", "song_id": "0039MnYb0qxYhV"},
+            headers={"Range": "bytes=0-9"},
+        )
+        assert resp.status_code == 206
+        assert resp.content == b"ID3PREVIEW"
+        assert resp.headers["content-range"] == "bytes 0-9/1024"
+        assert resp.headers["accept-ranges"] == "bytes"
+        assert resp.headers["cache-control"] == "no-store"
+        assert "SUPER_SECRET_VKEY" not in str(resp.headers)
+        assert captured_req_headers[0].get("Range") == "bytes=0-9"

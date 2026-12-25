@@ -12,11 +12,21 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 
 from rameau import __version__
 from rameau.config import Settings, get_settings
@@ -97,7 +107,9 @@ from rameau.services.music_search import (
     download_lx_track,
     extract_lyric_texts,
     fetch_lx_lyric,
+    open_preview_stream,
     resolve_lx_track_url,
+    resolve_youtube_audio_stream_url,
     search_tracks,
 )
 from rameau.services.music_theory import (
@@ -1446,6 +1458,69 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             source=source,
             count=len(items),
             items=items,
+        )
+
+    @api.get("/music/preview", tags=["music"])
+    def preview_music_stream(
+        request: Request,
+        source: Literal["tx", "wy", "kw", "kg", "mg", "youtube"] = Query(...),
+        song_id: str | None = Query(default=None),
+        url: str | None = Query(default=None),
+        quality: str = Query(default="128k"),
+    ) -> StreamingResponse:
+        """Stream a live audio preview directly to the browser without caching or disk writes."""
+        try:
+            if source == "youtube":
+                if not url or not url.strip():
+                    raise ValueError("Query parameter 'url' is required for source='youtube'.")
+                stream_url = resolve_youtube_audio_stream_url(
+                    url.strip(),
+                    timeout=cfg.music_http_timeout,
+                )
+            else:
+                if not song_id or not song_id.strip():
+                    raise ValueError("Query parameter 'song_id' is required for LX sources.")
+                resolved = resolve_lx_track_url(
+                    source,
+                    song_id.strip(),
+                    settings=cfg,
+                    quality=quality.strip() or "128k",
+                )
+                stream_url = resolved.url
+
+            upstream, status_code, headers = open_preview_stream(
+                stream_url,
+                range_header=request.headers.get("range"),
+                timeout=cfg.music_http_timeout,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except MusicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        media_type = headers.pop("Content-Type", "audio/mpeg")
+
+        def _iter_audio() -> Any:
+            try:
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                upstream.close()
+
+        return StreamingResponse(
+            _iter_audio(),
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
         )
 
     @api.get("/music/resolve", response_model=ResolvedTrackUrlResponse, tags=["music"])

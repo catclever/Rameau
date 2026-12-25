@@ -1,4 +1,4 @@
-import { useId, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -6,16 +6,21 @@ import {
   FileAudio,
   FileText,
   Globe,
+  Loader2,
   Mic,
   Music,
+  Pause,
+  Play,
   Plus,
   Search,
+  Square,
   Trash2,
   Upload,
 } from "lucide-react";
 import {
   createSongFromAudio,
   createSongFromChordPro,
+  getMusicPreviewUrl,
   resolveApiError,
   searchSongs,
   uploadAudioSong,
@@ -43,6 +48,8 @@ interface SidebarProps {
   onOpenStandaloneStudio: () => void;
   isStandaloneStudio: boolean;
   onAnnounce: (msg: string) => void;
+  onPreviewStart?: () => void;
+  stopPreviewNonce?: number;
 }
 
 const SAMPLE_CHORDPRO = `{title: 晴天 (示例弹唱谱)}
@@ -73,6 +80,8 @@ export function Sidebar({
   onOpenStandaloneStudio,
   isStandaloneStudio,
   onAnnounce,
+  onPreviewStart,
+  stopPreviewNonce,
 }: SidebarProps) {
   const [ingestOpen, setIngestOpen] = useState(true);
   const [ingestTab, setIngestTab] = useState<IngestTab>("search");
@@ -88,6 +97,85 @@ export function Sidebar({
   const [importingTrackKey, setImportingTrackKey] = useState<string | null>(
     null,
   );
+
+  // Search streaming preview state
+  const previewAudioRef = useRef<HTMLAudioElement>(null);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewTime, setPreviewTime] = useState(0);
+  const [previewDuration, setPreviewDuration] = useState(0);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const stopPreview = () => {
+    const audio = previewAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    setPreviewKey(null);
+    setPreviewPlaying(false);
+    setPreviewLoading(false);
+    setPreviewTime(0);
+    setPreviewDuration(0);
+    setPreviewError(null);
+  };
+
+  useEffect(() => {
+    if (!stopPreviewNonce) return;
+    if (previewAudioRef.current && !previewAudioRef.current.paused) {
+      previewAudioRef.current.pause();
+      setPreviewPlaying(false);
+    }
+  }, [stopPreviewNonce]);
+
+  const handleTogglePreview = async (item: TrackCandidateResponse) => {
+    const key = `${item.source}:${item.track_id}`;
+    const audio = previewAudioRef.current;
+    if (!audio) return;
+
+    setPreviewError(null);
+    if (previewKey === key) {
+      if (audio.paused) {
+        onPreviewStart?.();
+        try {
+          setPreviewLoading(true);
+          await audio.play();
+        } catch {
+          setPreviewLoading(false);
+          setPreviewError("试听播放失败，请稍后重试或切换音源。");
+        }
+      } else {
+        audio.pause();
+      }
+      return;
+    }
+
+    const previewUrl = getMusicPreviewUrl(item, "128k");
+    if (!previewUrl) {
+      setPreviewError("该候选歌曲暂无可试听地址。");
+      return;
+    }
+
+    onPreviewStart?.();
+    setPreviewKey(key);
+    setPreviewTime(0);
+    setPreviewDuration(item.duration_sec ?? 0);
+    setPreviewPlaying(false);
+    setPreviewLoading(true);
+
+    audio.src = previewUrl;
+    audio.load();
+    try {
+      await audio.play();
+      onAnnounce(`正在试听《${item.title}》`);
+    } catch {
+      setPreviewLoading(false);
+      setPreviewPlaying(false);
+      setPreviewError("该音源暂时无法试听，可尝试切换音源或直接导入。");
+    }
+  };
 
   // Upload state
   const [uploadFile, setUploadFile] = useState<File | null>(null);
@@ -125,6 +213,7 @@ export function Sidebar({
     e.preventDefault();
     const q = searchQuery.trim();
     if (!q) return;
+    stopPreview();
     setSearching(true);
     setIngestError(null);
     try {
@@ -479,44 +568,159 @@ export function Sidebar({
                 </div>
 
                 {searchResults.length > 0 && (
-                  <ul className="max-h-48 space-y-1.5 overflow-y-auto pt-1">
+                  <ul className="max-h-60 space-y-1.5 overflow-y-auto pt-1">
                     {searchResults.map((item) => {
                       const key = `${item.source}:${item.track_id}`;
                       const busy = importingTrackKey === key;
+                      const isActivePreview = previewKey === key;
+                      const isPreviewingNow = isActivePreview && previewPlaying;
+                      const isPreviewLoadingNow = isActivePreview && previewLoading;
+                      const effectiveDuration =
+                        (isActivePreview && previewDuration > 0
+                          ? previewDuration
+                          : item.duration_sec) ?? 0;
                       return (
                         <li
                           key={key}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-stone/70 bg-paper/50 px-2.5 py-1.5"
+                          className={`rounded-lg border px-2.5 py-1.5 transition-colors ${
+                            isActivePreview
+                              ? "border-patina/50 bg-patina-tint/45"
+                              : "border-stone/70 bg-paper/50"
+                          }`}
                         >
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-xs font-medium text-ink">
-                              {item.title}
-                            </p>
-                            <p className="truncate text-[11px] text-muted tabular-nums">
-                              {[
-                                item.artist || "未知歌手",
-                                item.album,
-                                item.duration_sec
-                                  ? formatDuration(item.duration_sec)
-                                  : null,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </p>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePreview(item)}
+                              aria-label={
+                                isPreviewingNow
+                                  ? `暂停试听 ${item.title}`
+                                  : `试听 ${item.title}`
+                              }
+                              title={isPreviewingNow ? "暂停试听" : "试听 (128k)"}
+                              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                                isActivePreview
+                                  ? "border-patina bg-patina text-white"
+                                  : "border-stone bg-surface text-ink hover:border-patina hover:text-patina"
+                              }`}
+                            >
+                              {isPreviewLoadingNow ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              ) : isPreviewingNow ? (
+                                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5 translate-x-[0.5px]" aria-hidden="true" />
+                              )}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-medium text-ink">
+                                {item.title}
+                              </p>
+                              <p className="truncate text-[11px] text-muted tabular-nums">
+                                {[
+                                  item.artist || "未知歌手",
+                                  item.album,
+                                  item.duration_sec
+                                    ? formatDuration(item.duration_sec)
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy || importingTrackKey !== null}
+                              onClick={() => {
+                                if (isActivePreview) stopPreview();
+                                void handleImportCandidate(item);
+                              }}
+                              className="shrink-0 rounded-md border border-burgundy/40 bg-surface px-2 py-1 text-[11px] font-medium text-burgundy hover:bg-burgundy hover:text-white disabled:opacity-45 transition-colors"
+                            >
+                              {busy ? "导入中…" : "导入"}
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            disabled={busy || importingTrackKey !== null}
-                            onClick={() => handleImportCandidate(item)}
-                            className="shrink-0 rounded-md border border-burgundy/40 bg-surface px-2 py-1 text-[11px] font-medium text-burgundy hover:bg-burgundy hover:text-white disabled:opacity-45 transition-colors"
-                          >
-                            {busy ? "导入中…" : "导入"}
-                          </button>
+
+                          {isActivePreview && (
+                            <div className="mt-1.5 flex items-center gap-1.5">
+                              <span className="font-mono text-[10px] text-muted tabular-nums w-8">
+                                {formatDuration(previewTime)}
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={Math.max(1, effectiveDuration)}
+                                step={0.5}
+                                value={Math.min(previewTime, Math.max(1, effectiveDuration))}
+                                aria-label={`试听进度 ${item.title}`}
+                                onChange={(e) => {
+                                  const next = Number(e.target.value);
+                                  setPreviewTime(next);
+                                  if (previewAudioRef.current) {
+                                    previewAudioRef.current.currentTime = next;
+                                  }
+                                }}
+                                className="h-1 flex-1 accent-patina cursor-pointer"
+                              />
+                              <span className="font-mono text-[10px] text-muted tabular-nums w-8 text-right">
+                                {effectiveDuration > 0
+                                  ? formatDuration(effectiveDuration)
+                                  : "--:--"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={stopPreview}
+                                aria-label="停止试听"
+                                title="停止试听"
+                                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted hover:bg-panel hover:text-burgundy"
+                              >
+                                <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
                         </li>
                       );
                     })}
                   </ul>
                 )}
+
+                {previewError && (
+                  <p role="alert" className="text-[11px] text-burgundy">
+                    {previewError}
+                  </p>
+                )}
+
+                <audio
+                  ref={previewAudioRef}
+                  preload="none"
+                  className="hidden"
+                  onPlaying={() => {
+                    setPreviewLoading(false);
+                    setPreviewPlaying(true);
+                    setPreviewError(null);
+                  }}
+                  onPause={() => setPreviewPlaying(false)}
+                  onWaiting={() => setPreviewLoading(true)}
+                  onCanPlay={() => setPreviewLoading(false)}
+                  onTimeUpdate={(e) => setPreviewTime(e.currentTarget.currentTime)}
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setPreviewDuration(dur);
+                    }
+                  }}
+                  onEnded={() => {
+                    setPreviewPlaying(false);
+                    setPreviewTime(0);
+                  }}
+                  onError={() => {
+                    if (previewKey) {
+                      setPreviewLoading(false);
+                      setPreviewPlaying(false);
+                      setPreviewError("该音源暂时无法试听，可尝试切换音源或直接导入。");
+                    }
+                  }}
+                />
               </form>
             )}
 

@@ -630,3 +630,83 @@ def download_lx_track(
         lyric_path=lyric_path,
         lyric_rel_path=lyric_rel_path,
     )
+
+
+def resolve_youtube_audio_stream_url(url: str, *, timeout: float = 15.0) -> str:
+    """Resolve a direct playable audio stream URL for a YouTube video via lazy yt-dlp."""
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Invalid stream URL: '{url}'.")
+
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise MusicSourceError(
+            "yt-dlp is not installed. Install optional audio extras (`uv sync --extra audio`)."
+        ) from exc
+
+    ydl_opts: dict[str, Any] = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "noplaylist": True,
+        "skip_download": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": timeout,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(cleaned, download=False)
+    except Exception as exc:
+        raise MusicSourceError(f"YouTube preview resolve failed: {exc}") from exc
+
+    if not isinstance(info, dict):
+        raise MusicSourceError("YouTube preview resolve returned empty metadata.")
+    stream_url = _clean_optional_str(info.get("url"))
+    if not stream_url:
+        raise MusicSourceError("YouTube preview resolve did not return a direct audio URL.")
+    return stream_url
+
+
+def open_preview_stream(
+    target_url: str,
+    *,
+    range_header: str | None = None,
+    timeout: float = 15.0,
+) -> tuple[Any, int, dict[str, str]]:
+    """Open an upstream audio HTTP stream with optional Range header for live preview."""
+    parsed = urlparse(target_url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise MusicSourceError("Resolved preview URL uses an unsupported scheme.")
+
+    headers: dict[str, str] = {"User-Agent": _USER_AGENT}
+    if range_header and range_header.strip():
+        headers["Range"] = range_header.strip()
+
+    req = urllib.request.Request(target_url, headers=headers, method="GET")
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise MusicSourceError(
+            f"Preview audio stream failed (HTTP {exc.code}: {exc.reason})."
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # Never embed signed audio URLs (e.g. vkey tokens) in error messages.
+        reason = getattr(exc, "reason", None) or type(exc).__name__
+        raise MusicSourceError(f"Preview audio stream failed: {reason}.") from exc
+
+    status_code = int(getattr(resp, "status", 200) or 200)
+    resp_headers_obj = resp.headers
+    out_headers: dict[str, str] = {
+        "Cache-Control": "no-store",
+    }
+    content_type = resp_headers_obj.get("Content-Type") if resp_headers_obj else None
+    out_headers["Content-Type"] = content_type or "audio/mpeg"
+
+    for header_name in ("Content-Length", "Content-Range", "Accept-Ranges"):
+        val = resp_headers_obj.get(header_name) if resp_headers_obj else None
+        if val:
+            out_headers[header_name] = val
+    out_headers.setdefault("Accept-Ranges", "bytes")
+
+    return resp, status_code, out_headers
