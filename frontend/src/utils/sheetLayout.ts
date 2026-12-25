@@ -246,8 +246,41 @@ export function resolveLineVocalSpan(line: SheetLineResponse): {
 }
 
 /**
- * Map a lyric line's syllables monotonically onto its timed Jianpu note onsets
- * (1-to-1 when syllable count == note count; evenly mapped across note onset times otherwise),
+ * Estimate singable syllable weight of a lyric token so multi-syllable English words
+ * (e.g. "music" = 2, "piano" = 3) consume proportionally more notes than monosyllables ("I", "man").
+ */
+export function estimateTokenSyllableCount(token: string): number {
+  const cleaned = token.trim();
+  if (!cleaned) return 1;
+  if (CJK_CHAR_RE.test(cleaned)) {
+    let cjkCount = 0;
+    for (const ch of cleaned) {
+      if (CJK_CHAR_RE.test(ch)) cjkCount += 1;
+    }
+    return Math.max(1, cjkCount);
+  }
+  const letters = cleaned.toLowerCase().replace(/[^a-z]/g, "");
+  if (letters.length <= 3) return 1;
+
+  // Count vowel groups (a, e, i, o, u, y)
+  let base = letters;
+  // Strip silent trailing 'e' unless preceded by consonant + 'le' (e.g. "little", "table")
+  if (base.endsWith("e") && !/[^aeiouy]le$/.test(base) && !base.endsWith("ee")) {
+    base = base.slice(0, -1);
+  }
+  const groups = base.match(/[aeiouy]+/g);
+  let count = groups ? groups.length : 1;
+  // Common hiatus vowel pairs pronounced as two syllables ("pi-a-no", "ra-di-o", "vi-o-lin")
+  const hiatus = base.match(/(ia|io|ua|uo|eo)/g);
+  if (hiatus) {
+    count += hiatus.length;
+  }
+  return Math.max(1, Math.min(6, count));
+}
+
+/**
+ * Map a lyric line's tokens monotonically onto its timed Jianpu note onsets using
+ * syllable-count weighting (so "music" = 2 syllables spans 2 notes and "man" = 1 lands on the next),
  * falling back to uniform distribution across the active vocal span when no notes exist.
  */
 export function alignLineSyllablesToNotes(
@@ -263,32 +296,54 @@ export function alignLineSyllablesToNotes(
   const n = tokens.length;
   const m = notes.length;
 
+  const weights = tokens.map((tok) => estimateTokenSyllableCount(tok));
+  const cumStarts: number[] = [];
+  let totalSyllables = 0;
+  for (let i = 0; i < n; i += 1) {
+    cumStarts.push(totalSyllables);
+    totalSyllables += weights[i];
+  }
+
   if (m > 0) {
     const starts: number[] = [];
-    if (n === m) {
+    if (n === 1) {
+      starts.push(notes[0].start_sec);
+    } else if (totalSyllables === m) {
+      // Exact syllable-to-note match: every word starts on its exact cumulative syllable note!
+      for (let i = 0; i < n; i += 1) {
+        starts.push(notes[Math.min(m - 1, cumStarts[i])].start_sec);
+      }
+    } else if (n === m && totalSyllables === n) {
       for (let i = 0; i < n; i += 1) {
         starts.push(notes[i].start_sec);
       }
-    } else if (n < m) {
-      for (let i = 0; i < n; i += 1) {
-        const noteIdx = n === 1 ? 0 : Math.round((i / (n - 1)) * (m - 1));
-        starts.push(notes[noteIdx].start_sec);
-      }
     } else if (m === 1) {
-      const span = Math.max(0.15, notes[0].end_sec - notes[0].start_sec, line.end_sec - notes[0].start_sec);
+      const span = Math.max(
+        0.15,
+        notes[0].end_sec - notes[0].start_sec,
+        line.end_sec - notes[0].start_sec,
+      );
       for (let i = 0; i < n; i += 1) {
-        starts.push(notes[0].start_sec + (i / n) * span);
+        starts.push(notes[0].start_sec + (cumStarts[i] / totalSyllables) * span);
       }
     } else {
+      // Map each token's cumulative syllable offset proportionally onto the note timeline.
+      const lastStartSyl = Math.max(1, cumStarts[n - 1]);
       for (let i = 0; i < n; i += 1) {
-        const pos = (i / (n - 1)) * (m - 1);
-        const lo = Math.floor(pos);
-        const hi = Math.min(m - 1, lo + 1);
-        const frac = pos - lo;
-        const t =
-          notes[lo].start_sec +
-          frac * (notes[hi].start_sec - notes[lo].start_sec);
-        starts.push(t);
+        const ratio = cumStarts[i] / lastStartSyl;
+        const pos = ratio * (m - 1);
+        if (n <= m) {
+          const noteIdx = Math.min(m - 1, Math.max(0, Math.round(pos)));
+          starts.push(notes[noteIdx].start_sec);
+        } else {
+          const lo = Math.floor(pos);
+          const hi = Math.min(m - 1, lo + 1);
+          const frac = pos - lo;
+          const t =
+            notes[lo].start_sec +
+            frac * (notes[hi].start_sec - notes[lo].start_sec);
+          starts.push(t);
+        }
       }
     }
 
@@ -309,8 +364,8 @@ export function alignLineSyllablesToNotes(
   const span = Math.max(0.1, vocalEnd - vocalStart);
   return tokens.map((text, idx) => ({
     text,
-    startSec: vocalStart + (idx / n) * span,
-    endSec: vocalStart + ((idx + 1) / n) * span,
+    startSec: vocalStart + (cumStarts[idx] / totalSyllables) * span,
+    endSec: vocalStart + ((cumStarts[idx] + weights[idx]) / totalSyllables) * span,
   }));
 }
 

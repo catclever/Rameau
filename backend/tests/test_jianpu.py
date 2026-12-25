@@ -564,3 +564,21 @@ def test_rms_vocal_gating_silences_quiet_bleed_and_estimates_beat_offset(tmp_pat
         tempo_bpm, beat_offset = beat_info
         bar_sec = 4.0 * 60.0 / tempo_bpm
         assert 0.0 <= beat_offset < bar_sec
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_segment_pitch_contour_coalesces_vocal_vibrato() -> None:
+    """Broad 5.5 Hz +-0.65st vocal vibrato on a sustained note must NOT be erased in clean mode."""
+    import numpy as np
+
+    times = np.arange(80, dtype=np.float64) * 0.01  # 0.80s
+    # Sustained G4 (66.85 center) oscillating 66.2 <-> 67.5 at 5.5 Hz
+    midi_vals = 66.85 + 0.65 * np.sin(2.0 * np.pi * 5.5 * times)
+    freqs = 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0)
+    confs = np.full(80, 0.86, dtype=np.float64)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    res = segment_pitch_contour(contour, tempo_bpm=112.35, grid_subdivision=16, detail_level="clean")
+    assert len(res.notes) == 1, f"Expected single coalesced vibrato note, got {res.notes}"
+    assert res.notes[0].midi == 67
+    assert (res.notes[0].end_sec - res.notes[0].start_sec) >= 0.70

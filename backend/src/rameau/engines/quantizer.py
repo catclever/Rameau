@@ -558,6 +558,79 @@ def _suppress_octave_jump_segments(
     return segs
 
 
+def _coalesce_vibrato_segments(
+    segments: list[list[int]],
+    times: Any,
+    midi_track: Any,
+    hop_sec: float,
+    onset_times: list[float],
+) -> list[list[int]]:
+    """Merge contiguous short segments oscillating within <=1.35st (vocal vibrato).
+
+    Broad singing vibrato (~5-6 Hz, +-0.6-0.8st) can split a single sustained note
+    into alternating 0.06-0.15s fragments that would otherwise be erased by the
+    minimum-note-duration filter. Detecting reversal-bearing short clusters keeps
+    the sustained note intact while leaving monotonic scale passages untouched.
+    """
+    if len(segments) < 2:
+        return segments
+    np = _import_numpy()
+    medians = [float(np.median(midi_track[s])) for s in segments]
+    starts = [float(times[s[0]]) for s in segments]
+    ends = [float(times[s[-1]]) + hop_sec for s in segments]
+    durs = [e - st for st, e in zip(starts, ends, strict=True)]
+
+    max_vib_seg_dur = 0.22
+    max_vib_gap = 0.08
+    max_vib_span_st = 1.35
+
+    out: list[list[int]] = []
+    i = 0
+    n = len(segments)
+    while i < n:
+        if durs[i] <= max_vib_seg_dur:
+            j = i + 1
+            run_min = medians[i]
+            run_max = medians[i]
+            while j < n:
+                gap = max(0.0, starts[j] - ends[j - 1])
+                if gap > max_vib_gap or durs[j] > max_vib_seg_dur:
+                    break
+                cand_min = min(run_min, medians[j])
+                cand_max = max(run_max, medians[j])
+                if (cand_max - cand_min) > max_vib_span_st:
+                    break
+                # Stop at a genuine strong audio onset if the pitch jumps noticeably.
+                if (
+                    abs(medians[j] - medians[j - 1]) >= 0.9
+                    and _has_onset_near(onset_times, ends[j - 1] - 0.03, starts[j] + 0.03)
+                    and j == i + 1
+                ):
+                    break
+                run_min = cand_min
+                run_max = cand_max
+                j += 1
+
+            run_len = j - i
+            if run_len >= 3:
+                # Confirm pitch oscillation (at least one direction reversal) OR repeated
+                # back-and-forth across <=1.35st (not a clean monotonic 3-note scale).
+                diffs = [medians[k + 1] - medians[k] for k in range(i, j - 1)]
+                has_reversal = any(
+                    diffs[k] * diffs[k + 1] < -1e-4 for k in range(len(diffs) - 1)
+                )
+                if has_reversal or (run_max - run_min) <= 1.0:
+                    merged_idx: list[int] = []
+                    for k in range(i, j):
+                        merged_idx.extend(segments[k])
+                    out.append(merged_idx)
+                    i = j
+                    continue
+        out.append(segments[i])
+        i += 1
+    return out
+
+
 def _has_onset_near(onset_times: list[float], window_start: float, window_end: float) -> bool:
     """Return True if any audio onset lies in `[window_start, window_end]`."""
     if not onset_times:
@@ -854,13 +927,21 @@ def segment_pitch_contour(
 
     candidate_segments.append(cur_indices)
 
-    # 3. Suppress brief <=100ms octave-jump spikes and split sustained notes at audio onsets.
+    # 3. Suppress brief <=100ms octave-jump spikes, coalesce vocal vibrato runs,
+    #    and split sustained notes at audio onsets.
     candidate_segments = _suppress_octave_jump_segments(
         candidate_segments,
         times,
         midi_track,
         hop_sec,
         pitch_change_semitones=pitch_change_semitones,
+    )
+    candidate_segments = _coalesce_vibrato_segments(
+        candidate_segments,
+        times,
+        midi_track,
+        hop_sec,
+        onset_times,
     )
 
     refined_segments: list[list[int]] = []
