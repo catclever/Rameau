@@ -93,6 +93,26 @@ def test_extract_bassline_notes_bottom_voice_chord_boost_and_quantization() -> N
     fallback_bass = extract_bassline_notes(upper_bass_poly, chords, tempo_bpm=120.0)
     assert [n.midi for n in fallback_bass] == [57, 59, 60]
 
+    # Real-world noisy bass consolidation: jittered C2+C3 octave harmonic + mid-register G3 (55)
+    # pulse + weak Eb2 (39) kick-drum transient must collapse into a single steady C2 note.
+    noisy_c_bar = [
+        PolyphonicNote(0.00, 0.25, 55, 0.70),  # G3 mid-register pulse (> 50 ignored)
+        PolyphonicNote(0.00, 0.45, 48, 0.62),  # C3 2nd harmonic
+        PolyphonicNote(0.06, 0.50, 36, 0.58),  # C2 fundamental slightly jittered
+        PolyphonicNote(0.50, 0.98, 48, 0.60),  # C3 sustained next beat
+        PolyphonicNote(0.54, 0.96, 36, 0.61),  # C2 fundamental
+        PolyphonicNote(1.00, 1.20, 39, 0.38),  # Weak Eb2 non-chord kick-drum ghost -> dropped
+        PolyphonicNote(1.50, 1.98, 43, 0.75),  # G2 (5) steady bass note
+    ]
+    clean_bass = extract_bassline_notes(
+        noisy_c_bar,
+        [ChordSegment(0.0, 2.0, "C", 0.9)],
+        tempo_bpm=120.0,
+    )
+    assert [n.midi for n in clean_bass] == [36, 43]
+    assert clean_bass[0].beats == pytest.approx(2.0, abs=1e-4)
+    assert clean_bass[1].beats == pytest.approx(1.0, abs=1e-4)
+
 
 def test_classify_chord_texture_all_five_patterns_and_short_silence() -> None:
     tempo = 120.0  # 1 beat = 0.5s, span [0, 2.0] = 4 beats

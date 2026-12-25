@@ -1143,7 +1143,7 @@ def align_chords_and_lyrics(
             timed_chords,
             tempo_bpm=resolved_tempo_bpm if resolved_tempo_bpm is not None else 100.0,
             beat_offset_sec=resolved_beat_offset if resolved_beat_offset is not None else 0.0,
-            grid_subdivision=16,
+            grid_subdivision=8,
         )
     bass_jianpu_notes_all, bass_key_header, _has_bass_raw = _prepare_sheet_jianpu(
         effective_bass_notes,

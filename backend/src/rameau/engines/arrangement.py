@@ -19,15 +19,16 @@ from rameau.services.jianpu import JianpuNote, format_jianpu_note_text
 from rameau.services.music_theory import parse_chord_root_and_bass
 
 _BASS_MIN_MIDI = 28
-_BASS_PRIMARY_MAX_MIDI = 55
+_BASS_PRIMARY_MAX_MIDI = 50
+_BASS_SECONDARY_MAX_MIDI = 55
 _BASS_FALLBACK_MAX_MIDI = 60
 _BASS_MIN_PRIMARY_NOTES = 4
 _BASS_MIN_AMP = 0.05
 _BASS_GHOST_AMP_RATIO = 0.30
-_BASS_DECAY_PROMINENCE_RATIO = 0.45
-_BASS_MERGE_MAX_GAP_SEC = 0.08
-_BASS_MIN_DUR_SEC = 0.12
-_BASS_MIN_BEATS = 0.25
+_BASS_SLOT_MIN_OVERLAP_RATIO = 0.35
+_BASS_SLOT_MIN_OVERLAP_SEC = 0.10
+_BASS_MAX_MERGED_BEATS = 4.0
+_BASS_GLITCH_MIN_AMP = 0.50
 
 _TEXTURE_ONSET_CLUSTER_SEC = 0.045
 _TEXTURE_OOM_PAH_SPLIT_MIDI = 55
@@ -65,15 +66,7 @@ class _ChordRootSpan:
     end_sec: float
     root_pc: int | None
     bass_pc: int | None
-
-
-@dataclass(slots=True)
-class _VoiceSegment:
-    start_sec: float
-    end_sec: float
-    midi: int
-    amplitude: float
-    src_idx: int
+    is_minor: bool = False
 
 
 def _normalize_poly_notes(
@@ -136,12 +129,20 @@ def _normalize_chord_spans(chords: Sequence[Any] | None) -> list[_ChordRootSpan]
         root_pc, bass_pc = parse_chord_root_and_bass(label)
         if root_pc is None:
             continue
+        base_label = label.split("/", 1)[0].strip()
+        qual = base_label[2:] if len(base_label) >= 2 and base_label[1] in ("#", "b") else base_label[1:]
+        qual_low = qual.lower()
+        is_minor = (
+            qual_low.startswith(("min", "dim", "-"))
+            or (qual_low.startswith("m") and not qual_low.startswith("maj"))
+        )
         spans.append(
             _ChordRootSpan(
                 start_sec=start_sec,
                 end_sec=max(start_sec + 0.05, end_sec),
                 root_pc=root_pc,
                 bass_pc=bass_pc,
+                is_minor=is_minor,
             )
         )
     spans.sort(key=lambda s: s.start_sec)
@@ -151,41 +152,60 @@ def _normalize_chord_spans(chords: Sequence[Any] | None) -> list[_ChordRootSpan]
 def _active_chord_pcs(
     chord_spans: Sequence[_ChordRootSpan],
     t_mid: float,
-) -> tuple[int | None, int | None]:
+) -> tuple[int | None, int | None, bool]:
     if not chord_spans:
-        return None, None
+        return None, None, False
     best: _ChordRootSpan | None = None
     for span in chord_spans:
         if span.start_sec <= t_mid + 1e-6:
             best = span
             if t_mid < span.end_sec:
-                return span.root_pc, span.bass_pc
+                return span.root_pc, span.bass_pc, span.is_minor
         else:
             break
     if best is not None and t_mid <= best.end_sec + 1.0:
-        return best.root_pc, best.bass_pc
-    return None, None
+        return best.root_pc, best.bass_pc, best.is_minor
+    return None, None, False
 
 
-def _bass_rank_key(
-    item: tuple[int, _PolyItem, float],
+def _chord_harmony_weight(
+    pc: int,
     *,
     root_pc: int | None,
     bass_pc: int | None,
-) -> tuple[float, int, float]:
-    _idx, note, eff_amp = item
-    pc = note.midi % 12
-    chord_bonus = 0.0
+    is_minor: bool = False,
+) -> tuple[float, bool]:
+    """Return (score_multiplier, is_chord_tone) for a bass pitch class against the active chord."""
     if bass_pc is not None:
         if pc == bass_pc:
-            chord_bonus = 6.0
-        elif root_pc is not None and pc == root_pc:
-            chord_bonus = 1.5
+            return 1.85, True
+        if root_pc is not None and pc == root_pc:
+            return 1.35, True
     elif root_pc is not None and pc == root_pc:
-        chord_bonus = 4.5
-    amp_bonus = min(2.0, 2.0 * eff_amp)
-    # Lower rank score wins: prefers lowest pitch, boosted for chord root/slash-bass.
-    return (float(note.midi) - chord_bonus - amp_bonus, note.midi, -note.start_sec)
+        return 1.65, True
+    if root_pc is not None:
+        interval = (pc - root_pc) % 12
+        if interval == 7:
+            return 1.25, True
+        third_interval = 3 if is_minor else 4
+        if interval == third_interval:
+            return 1.00, True
+        return 0.72, False
+    return 1.00, True
+
+
+@dataclass(slots=True)
+class _BassSlotPick:
+    slot_idx: int
+    start_beat: float
+    end_beat: float
+    start_sec: float
+    end_sec: float
+    pc: int
+    midi: int
+    confidence: float
+    is_chord_tone: bool
+    chord_key: tuple[int | None, int | None]
 
 
 def extract_bassline_notes(
@@ -194,9 +214,18 @@ def extract_bassline_notes(
     *,
     tempo_bpm: float,
     beat_offset_sec: float = 0.0,
-    grid_subdivision: int = 16,
+    grid_subdivision: int = 8,
 ) -> list[QuantizedNote]:
-    """Extract a clean monophonic bassline via chord-aware inverse-skyline + 16th quantization."""
+    """Extract a clean, rhythmically steady monophonic bassline via half-beat slot voting.
+
+    Pipeline:
+    1. Tighten register to true bass (`MIDI 28–50`, E1–D3; fallback `55` then `60`) to exclude
+       mid-register piano/guitar comping pulses (`E3–G3`).
+    2. Vote per half-beat (8th-note) slot by pitch class so Basic Pitch onset jitter (`50–100ms`)
+       and `C2/C3` octave harmonics reinforce each other instead of shredding notes into 16th blips.
+    3. Merge contiguous same-pitch-class slots (locking octaves & breaking cleanly at chord changes
+       or 4-beat bar spans) and drop isolated single-slot weak non-chord kick-drum ghosts.
+    """
     if not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0:
         raise ValueError(f"tempo_bpm must be finite and > 0, got {tempo_bpm!r}")
     if grid_subdivision < 1:
@@ -206,14 +235,13 @@ def extract_bassline_notes(
     if not valid_notes:
         return []
 
-    # 1. Bass register MIDI 28..55 (fallback 28..60 when fewer than 4 notes).
-    primary = [n for n in valid_notes if _BASS_MIN_MIDI <= n.midi <= _BASS_PRIMARY_MAX_MIDI]
-    if len(primary) >= _BASS_MIN_PRIMARY_NOTES:
-        candidates = primary
-    else:
-        candidates = [
-            n for n in valid_notes if _BASS_MIN_MIDI <= n.midi <= _BASS_FALLBACK_MAX_MIDI
-        ]
+    # 1. Bass register ladder: 28..50 -> 28..55 -> 28..60.
+    candidates: list[_PolyItem] = []
+    for max_midi in (_BASS_PRIMARY_MAX_MIDI, _BASS_SECONDARY_MAX_MIDI, _BASS_FALLBACK_MAX_MIDI):
+        subset = [n for n in valid_notes if _BASS_MIN_MIDI <= n.midi <= max_midi]
+        if len(subset) >= _BASS_MIN_PRIMARY_NOTES or max_midi == _BASS_FALLBACK_MAX_MIDI:
+            candidates = subset
+            break
     if not candidates:
         return []
 
@@ -232,130 +260,163 @@ def extract_bassline_notes(
 
     chord_spans = _normalize_chord_spans(chords)
 
-    # 3. Elementary-interval inverse-skyline bottom-voice collapse.
-    boundaries = sorted({t for n in prominent for t in (n.start_sec, n.end_sec)})
-    if len(boundaries) < 2:
-        return []
+    # 3. Half-beat (8th-note) slot grid pitch-class voting.
+    beats_per_sec = float(tempo_bpm) / 60.0
+    sec_per_beat = 60.0 / float(tempo_bpm)
+    slot_beats = max(0.5, 4.0 / float(grid_subdivision))
+    slot_sec = slot_beats * sec_per_beat
+    min_ov_sec = min(_BASS_SLOT_MIN_OVERLAP_SEC, _BASS_SLOT_MIN_OVERLAP_RATIO * slot_sec)
+    min_ov_sec = max(min_ov_sec, _BASS_SLOT_MIN_OVERLAP_RATIO * slot_sec)
 
-    raw_segments: list[_VoiceSegment] = []
-    for b_idx in range(len(boundaries) - 1):
-        t0 = boundaries[b_idx]
-        t1 = boundaries[b_idx + 1]
-        if (t1 - t0) <= 1e-6:
+    min_t = min(n.start_sec for n in prominent)
+    max_t = max(n.end_sec for n in prominent)
+    first_slot = math.floor(((min_t - float(beat_offset_sec)) * beats_per_sec) / slot_beats)
+    last_slot = math.ceil(((max_t - float(beat_offset_sec)) * beats_per_sec) / slot_beats)
+
+    # Active sliding pointer into time-sorted `prominent` notes for O(N + S) scanning.
+    picks: list[_BassSlotPick] = []
+    for slot_idx in range(first_slot, last_slot):
+        sb = slot_idx * slot_beats
+        eb = (slot_idx + 1) * slot_beats
+        t0 = float(beat_offset_sec) + sb * sec_per_beat
+        t1 = float(beat_offset_sec) + eb * sec_per_beat
+        if t1 <= 0.0:
             continue
         t_mid = 0.5 * (t0 + t1)
 
-        active: list[tuple[int, _PolyItem, float]] = []
-        for idx, n in enumerate(prominent):
-            if n.start_sec <= t_mid <= n.end_sec:
-                age = max(0.0, t_mid - n.start_sec)
-                eff_amp = n.amplitude * math.exp(-0.5 * max(0.0, age - 0.35))
-                active.append((idx, n, eff_amp))
-        if not active:
+        # Group overlapping bass candidates by pitch class so C2 + C3 reinforce each other.
+        pc_groups: dict[int, list[tuple[_PolyItem, float]]] = {}
+        for n in prominent:
+            if n.start_sec >= t1:
+                break
+            if n.end_sec <= t0:
+                continue
+            ov = min(n.end_sec, t1) - max(n.start_sec, t0)
+            if ov >= min_ov_sec:
+                pc_groups.setdefault(n.midi % 12, []).append((n, ov))
+
+        if not pc_groups:
             continue
 
-        max_eff = max(item[2] for item in active)
-        viable = [item for item in active if item[2] >= (_BASS_DECAY_PROMINENCE_RATIO * max_eff)]
-        if not viable:
-            viable = active
+        root_pc, bass_pc, is_minor = _active_chord_pcs(chord_spans, t_mid)
+        best_pc: int | None = None
+        best_score = -1.0
+        best_midi = 48
+        best_conf = 0.0
+        best_is_chord = True
 
-        root_pc, bass_pc = _active_chord_pcs(chord_spans, t_mid)
-        win_idx, win_note, _win_eff = min(
-            viable,
-            key=lambda item, r=root_pc, b=bass_pc: _bass_rank_key(
-                item, root_pc=r, bass_pc=b
-            ),
-        )
-
-        if (
-            raw_segments
-            and raw_segments[-1].src_idx == win_idx
-            and abs(t0 - raw_segments[-1].end_sec) <= 1e-5
-        ):
-            raw_segments[-1].end_sec = t1
-        else:
-            raw_segments.append(
-                _VoiceSegment(
-                    start_sec=t0,
-                    end_sec=t1,
-                    midi=win_note.midi,
-                    amplitude=win_note.amplitude,
-                    src_idx=win_idx,
-                )
+        for pc, items in pc_groups.items():
+            # Union coverage of this pitch class within the slot (0..1) + peak weighted amplitude.
+            intervals = sorted(
+                (max(n.start_sec, t0), min(n.end_sec, t1)) for n, _ov in items
             )
+            union_sec = 0.0
+            cur_s, cur_e = intervals[0]
+            for s, e in intervals[1:]:
+                if s <= cur_e:
+                    cur_e = max(cur_e, e)
+                else:
+                    union_sec += cur_e - cur_s
+                    cur_s, cur_e = s, e
+            union_sec += cur_e - cur_s
+            coverage = min(1.0, union_sec / max(1e-6, slot_sec))
 
-    if not raw_segments:
-        return []
+            max_amp = max(n.amplitude for n, _ov in items)
+            lowest_midi = min(n.midi for n, _ov in items)
+            # Mild preference for lower real bass pitches without letting ghosts beat chord roots.
+            low_bonus = 1.0 + 0.025 * max(0.0, float(_BASS_PRIMARY_MAX_MIDI + 2 - lowest_midi))
+            chord_mult, is_chord_tone = _chord_harmony_weight(
+                pc, root_pc=root_pc, bass_pc=bass_pc, is_minor=is_minor
+            )
+            # Harmonic reinforcement bonus when fundamental + octave co-occur.
+            octave_bonus = 1.12 if len({n.midi for n, _ov in items}) >= 2 else 1.0
 
-    # 4. Merge consecutive same-pitch fragments & discard micro-blips (< 0.12s or < 0.25 beats).
-    merged: list[_VoiceSegment] = [raw_segments[0]]
-    for cur in raw_segments[1:]:
-        prev = merged[-1]
-        gap = cur.start_sec - prev.end_sec
-        prev_dur = prev.end_sec - prev.start_sec
-        cur_dur = cur.end_sec - cur.start_sec
-        if cur.midi == prev.midi and gap <= _BASS_MERGE_MAX_GAP_SEC + 1e-6:
-            total_d = max(1e-6, prev_dur + cur_dur)
-            prev.amplitude = (prev.amplitude * prev_dur + cur.amplitude * cur_dur) / total_d
-            prev.end_sec = max(prev.end_sec, cur.end_sec)
-        else:
-            merged.append(cur)
+            score = coverage * (0.4 + 0.6 * max_amp) * low_bonus * chord_mult * octave_bonus
+            if score > best_score or (abs(score - best_score) <= 1e-9 and lowest_midi < best_midi):
+                best_score = score
+                best_pc = pc
+                best_midi = lowest_midi
+                best_conf = max_amp
+                best_is_chord = is_chord_tone
 
-    beats_per_sec = float(tempo_bpm) / 60.0
-    filtered = [
-        seg
-        for seg in merged
-        if (seg.end_sec - seg.start_sec) >= _BASS_MIN_DUR_SEC
-        and ((seg.end_sec - seg.start_sec) * beats_per_sec) >= _BASS_MIN_BEATS
-    ]
-    if not filtered:
-        return []
+        if best_pc is None:
+            continue
 
-    # 5. Quantize onto 16th-note grid relative to beat_offset_sec, strictly non-overlapping.
-    step_beats = 4.0 / float(grid_subdivision)
-    snapped: list[list[Any]] = []
-    for seg in filtered:
-        start_sec = seg.start_sec
-        end_sec = seg.end_sec
-        if snapped:
-            prev_end_sec = float(snapped[-1][1])
-            start_sec = max(start_sec, prev_end_sec)
-            if end_sec <= start_sec + 1e-4:
-                continue
-
-        rel_start_beat = (start_sec - float(beat_offset_sec)) * beats_per_sec
-        raw_dur_beats = max(0.0, (end_sec - start_sec) * beats_per_sec)
-        q_start = round(rel_start_beat / step_beats) * step_beats
-        q_beats = max(step_beats, round(raw_dur_beats / step_beats) * step_beats)
-
-        if snapped:
-            prev = snapped[-1]
-            prev_start = float(prev[4])
-            prev_beats = float(prev[5])
-            prev_end_beat = prev_start + prev_beats
-
-            if q_start <= prev_start + 1e-9:
-                if prev_beats > step_beats + 1e-9:
-                    prev[5] = step_beats
-                q_start = prev_start + float(prev[5])
-            elif q_start < prev_end_beat - 1e-9:
-                prev[5] = max(step_beats, q_start - prev_start)
-                q_start = prev_start + float(prev[5])
-
-        snapped.append([start_sec, end_sec, seg.midi, seg.amplitude, q_start, q_beats])
-
-    return [
-        NoteEvent(
-            start_sec=round(float(item[0]), 4),
-            end_sec=round(float(item[1]), 4),
-            midi=int(item[2]),
-            raw_midi=round(float(item[2]), 3),
-            confidence=round(float(item[3]), 4),
-            beats=round(float(item[5]), 4),
-            start_beat=round(float(item[4]), 4),
+        picks.append(
+            _BassSlotPick(
+                slot_idx=slot_idx,
+                start_beat=sb,
+                end_beat=eb,
+                start_sec=max(0.0, t0),
+                end_sec=max(0.0, t1),
+                pc=best_pc,
+                midi=best_midi,
+                confidence=best_conf,
+                is_chord_tone=best_is_chord,
+                chord_key=(root_pc, bass_pc),
+            )
         )
-        for item in snapped
-    ]
+
+    if not picks:
+        return []
+
+    # 4. Merge contiguous same-pitch-class slots (locking octaves, splitting at chord changes
+    #    or 4-beat max sustained span).
+    groups: list[list[_BassSlotPick]] = [[picks[0]]]
+    for p in picks[1:]:
+        cur_group = groups[-1]
+        prev = cur_group[-1]
+        cur_span_beats = cur_group[-1].end_beat - cur_group[0].start_beat
+        if (
+            p.slot_idx == prev.slot_idx + 1
+            and p.pc == prev.pc
+            and p.chord_key == prev.chord_key
+            and (cur_span_beats + slot_beats) <= _BASS_MAX_MERGED_BEATS + 1e-6
+        ):
+            cur_group.append(p)
+        else:
+            groups.append([p])
+
+    # 5. Drop isolated single-slot weak non-chord blips (kick-drum / transient ghosts) and
+    #    stabilize MIDI octave per merged bass note.
+    median_midi = float(np.median([p.midi for p in picks]))
+    result: list[QuantizedNote] = []
+    for grp in groups:
+        dur_beats = grp[-1].end_beat - grp[0].start_beat
+        mean_conf = float(np.mean([p.confidence for p in grp]))
+        any_chord = any(p.is_chord_tone for p in grp)
+        if len(grp) == 1 and not any_chord and mean_conf < _BASS_GLITCH_MIN_AMP:
+            continue
+
+        # Lock octave: pick the most common / lowest observed MIDI in the group,
+        # nudging isolated octave jumps back toward the bassline register median.
+        midi_counts: dict[int, int] = {}
+        for p in grp:
+            midi_counts[p.midi] = midi_counts.get(p.midi, 0) + 1
+        chosen_midi = min(midi_counts.keys(), key=lambda m: (-midi_counts[m], m))
+        if chosen_midi - median_midi >= 10.0 and (chosen_midi - 12) >= _BASS_MIN_MIDI:
+            chosen_midi -= 12
+
+        start_sec = grp[0].start_sec
+        end_sec = grp[-1].end_sec
+        if result and start_sec < result[-1].end_sec:
+            start_sec = result[-1].end_sec
+        if end_sec <= start_sec + 1e-4:
+            continue
+
+        result.append(
+            NoteEvent(
+                start_sec=round(float(start_sec), 4),
+                end_sec=round(float(end_sec), 4),
+                midi=int(chosen_midi),
+                raw_midi=round(float(chosen_midi), 3),
+                confidence=round(mean_conf, 4),
+                beats=round(float(dur_beats), 4),
+                start_beat=round(float(grp[0].start_beat), 4),
+            )
+        )
+
+    return result
 
 
 @dataclass(slots=True)
