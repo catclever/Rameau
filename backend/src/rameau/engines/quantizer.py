@@ -586,11 +586,17 @@ def _suppress_octave_jump_segments(
     *,
     pitch_change_semitones: float,
 ) -> list[list[int]]:
-    """Heal or suppress brief <=100ms +-11..13st octave spikes when neighbors agree within 2st."""
+    """Heal or suppress harmonic-lock jumps (+-12st 2nd harmonic, +19st 3rd harmonic).
+
+    Brief <=100ms octave spikes between differing neighbors are dropped as before;
+    sustained <=450ms harmonic locks (e.g. CREPE jumping to 3*f0 = +19.02st on a
+    bright vowel while both neighbors stay on f0) are folded back to the fundamental.
+    """
     if len(segments) < 3:
         return segments
     np = _import_numpy()
     segs = [list(s) for s in segments]
+    harmonic_lock_max_sec = 0.45
     changed = True
     while changed and len(segs) >= 3:
         changed = False
@@ -602,36 +608,54 @@ def _suppress_octave_jump_segments(
                 cur_seg = segs[i]
                 next_seg = segs[i + 1]
                 dur_cur = (float(times[cur_seg[-1]]) + hop_sec) - float(times[cur_seg[0]])
-                if dur_cur <= _OCTAVE_SPIKE_MAX_SEC:
+                if dur_cur <= harmonic_lock_max_sec:
                     m_prev = float(np.median(midi_track[prev_seg]))
                     m_cur = float(np.median(midi_track[cur_seg]))
                     m_next = float(np.median(midi_track[next_seg]))
-                    d_prev = abs(m_cur - m_prev)
-                    d_next = abs(m_cur - m_next)
-                    if (
-                        abs(m_prev - m_next) <= 2.0
-                        and 10.5 <= d_prev <= 13.5
-                        and 10.5 <= d_next <= 13.5
-                    ):
+                    d_prev = m_cur - m_prev
+                    d_next = m_cur - m_next
+                    is_octave_jump = (
+                        abs(m_prev - m_next) <= 3.5
+                        and 10.5 <= abs(d_prev) <= 13.5
+                        and 10.5 <= abs(d_next) <= 13.5
+                        and (d_prev * d_next) > 0.0
+                    )
+                    is_third_harmonic_jump = (
+                        abs(m_prev - m_next) <= 3.5
+                        and 17.5 <= d_prev <= 20.5
+                        and 17.5 <= d_next <= 20.5
+                    )
+                    if is_octave_jump or is_third_harmonic_jump:
                         gap_left = max(
                             0.0, float(times[cur_seg[0]]) - (float(times[prev_seg[-1]]) + hop_sec)
                         )
                         gap_right = max(
                             0.0, float(times[next_seg[0]]) - (float(times[cur_seg[-1]]) + hop_sec)
                         )
+                        target_mid = 0.5 * (m_prev + m_next)
+                        shift = (
+                            -19.01955
+                            if is_third_harmonic_jump
+                            else round((target_mid - m_cur) / 12.0) * 12.0
+                        )
                         if (
                             abs(m_prev - m_next) < pitch_change_semitones
-                            and gap_left <= 0.10
-                            and gap_right <= 0.10
+                            and gap_left <= 0.12
+                            and gap_right <= 0.12
                         ):
-                            target_mid = 0.5 * (m_prev + m_next)
-                            octave_shift = round((target_mid - m_cur) / 12.0) * 12.0
-                            midi_track[cur_seg] = midi_track[cur_seg] + octave_shift
+                            midi_track[cur_seg] = midi_track[cur_seg] + shift
                             out[-1] = prev_seg + cur_seg + next_seg
                             i += 2
                             changed = True
                             continue
-                        # Neighboring notes differ slightly (1..2st): drop isolated octave spike.
+                        if dur_cur <= _OCTAVE_SPIKE_MAX_SEC and is_octave_jump:
+                            # Brief octave spike between differing notes: drop as before.
+                            i += 1
+                            changed = True
+                            continue
+                        # Longer harmonic lock on a real sung vowel: fold back to fundamental!
+                        midi_track[cur_seg] = midi_track[cur_seg] + shift
+                        out.append(cur_seg)
                         i += 1
                         changed = True
                         continue
@@ -648,12 +672,12 @@ def _coalesce_vibrato_segments(
     hop_sec: float,
     onset_times: list[float],
 ) -> list[list[int]]:
-    """Merge contiguous short segments oscillating within <=1.35st (vocal vibrato).
+    """Merge contiguous short segments oscillating periodically (vocal vibrato).
 
-    Broad singing vibrato (~5-6 Hz, +-0.6-0.8st) can split a single sustained note
-    into alternating 0.06-0.15s fragments that would otherwise be erased by the
-    minimum-note-duration filter. Detecting reversal-bearing short clusters keeps
-    the sustained note intact while leaving monotonic scale passages untouched.
+    Supports both standard singing vibrato (>=3 short segments within <=1.35st,
+    >=1 reversal) and wide theatrical/operatic vibrato (>=4 short segments within
+    <=2.40st with >=2 alternating direction reversals), while leaving monotonic
+    scale passages and distinct words separated by onsets untouched.
     """
     if len(segments) < 2:
         return segments
@@ -663,9 +687,11 @@ def _coalesce_vibrato_segments(
     ends = [float(times[s[-1]]) + hop_sec for s in segments]
     durs = [e - st for st, e in zip(starts, ends, strict=True)]
 
-    max_vib_seg_dur = 0.14
+    max_vib_seg_dur = 0.16
+    max_narrow_seg_dur = 0.14
     max_vib_gap = 0.06
-    max_vib_span_st = 1.35
+    max_narrow_span_st = 1.35
+    max_wide_span_st = 2.40
 
     out: list[list[int]] = []
     i = 0
@@ -687,7 +713,7 @@ def _coalesce_vibrato_segments(
                     break
                 cand_min = min(run_min, medians[j])
                 cand_max = max(run_max, medians[j])
-                if (cand_max - cand_min) > max_vib_span_st:
+                if (cand_max - cand_min) > max_wide_span_st:
                     break
                 # Stop at a genuine strong audio onset if the pitch jumps noticeably.
                 if (
@@ -700,14 +726,19 @@ def _coalesce_vibrato_segments(
                 j += 1
 
             run_len = j - i
+            span_st = run_max - run_min
             if run_len >= 3:
-                # Confirm pitch oscillation (at least one direction reversal) OR repeated
-                # back-and-forth across <=1.35st (not a clean monotonic 3-note scale).
                 diffs = [medians[k + 1] - medians[k] for k in range(i, j - 1)]
-                has_reversal = any(
-                    diffs[k] * diffs[k + 1] < -1e-4 for k in range(len(diffs) - 1)
+                reversals = sum(
+                    1 for k in range(len(diffs) - 1) if diffs[k] * diffs[k + 1] < -1e-4
                 )
-                if has_reversal or (run_max - run_min) <= 1.0:
+                is_narrow_vib = (
+                    span_st <= max_narrow_span_st
+                    and all(durs[k] <= max_narrow_seg_dur for k in range(i, j))
+                    and (reversals >= 1 or span_st <= 1.0)
+                )
+                is_wide_periodic_vib = run_len >= 4 and span_st <= max_wide_span_st and reversals >= 2
+                if is_narrow_vib or is_wide_periodic_vib:
                     merged_idx: list[int] = []
                     for k in range(i, j):
                         merged_idx.extend(segments[k])
@@ -1123,7 +1154,22 @@ def segment_pitch_contour(
                 continue
 
         seg_midi = midi_track[seg]
-        raw_midi = float(np.median(seg_midi))
+        # For wide-vibrato sustained notes (span >= 1.5st), weight by vocal RMS energy so
+        # the target pitch center isn't pulled flat by quieter vibrato troughs.
+        if (
+            local_rms is not None
+            and seg_midi.size >= 8
+            and (float(np.max(seg_midi)) - float(np.min(seg_midi))) >= 1.5
+        ):
+            seg_w = np.clip(np.asarray(local_rms[seg], dtype=np.float64), 0.0, None)
+            w_sum = float(np.sum(seg_w))
+            raw_midi = (
+                float(np.sum(seg_midi * seg_w) / w_sum)
+                if w_sum > 1e-6
+                else float(np.median(seg_midi))
+            )
+        else:
+            raw_midi = float(np.median(seg_midi))
         midi_int = round(raw_midi)
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 

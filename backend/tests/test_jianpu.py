@@ -583,6 +583,28 @@ def test_segment_pitch_contour_coalesces_vocal_vibrato() -> None:
     assert res.notes[0].midi == 67
     assert (res.notes[0].end_sec - res.notes[0].start_sec) >= 0.70
 
+    # Wide theatrical vibrato (+-1.05st around C4 = 60.0 for 0.90s) must also coalesce into 1 C4 note
+    t_wide = np.arange(90, dtype=np.float64) * 0.01
+    m_wide = 59.8 + 1.05 * np.sin(2.0 * np.pi * 5.5 * t_wide)
+    c_wide = np.column_stack(
+        (t_wide, 440.0 * np.power(2.0, (m_wide - 69.0) / 12.0), np.full(90, 0.85))
+    ).astype(np.float32)
+    res_wide = segment_pitch_contour(c_wide, tempo_bpm=112.35, grid_subdivision=16, detail_level="clean")
+    assert len(res_wide.notes) == 1, f"Expected 1 wide-vibrato C4 note, got {res_wide.notes}"
+    assert res_wide.notes[0].midi == 60
+    assert (res_wide.notes[0].end_sec - res_wide.notes[0].start_sec) >= 0.80
+
+    # 3rd-harmonic (+19st = 3*f0) CREPE lock lasting 0.22s inside an E4 (64) note must fold back to E4!
+    t_harm = np.arange(55, dtype=np.float64) * 0.01
+    m_harm = np.full(55, 64.0, dtype=np.float64)
+    m_harm[15:37] = 83.0  # +19st 3rd harmonic lock for 0.22s
+    c_harm = np.column_stack(
+        (t_harm, 440.0 * np.power(2.0, (m_harm - 69.0) / 12.0), np.full(55, 0.78))
+    ).astype(np.float32)
+    res_harm = segment_pitch_contour(c_harm, tempo_bpm=112.35, grid_subdivision=16, detail_level="clean")
+    assert len(res_harm.notes) == 1, f"Expected folded single E4 note, got {res_harm.notes}"
+    assert res_harm.notes[0].midi == 64
+
 
 @pytest.mark.skipif(not _has_audio_stack(), reason="audio extras (librosa/soundfile) not installed")
 def test_segment_pitch_contour_rescues_staccato_and_splits_rms_valley(tmp_path: Path) -> None:
