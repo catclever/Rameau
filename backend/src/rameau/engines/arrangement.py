@@ -77,10 +77,12 @@ class _VoiceSegment:
 
 
 def _normalize_poly_notes(
-    polyphonic_notes: Sequence[PolyphonicNote | dict[str, Any]] | None,
+    polyphonic_notes: Sequence[PolyphonicNote | _PolyItem | dict[str, Any]] | None,
 ) -> list[_PolyItem]:
     if not polyphonic_notes:
         return []
+    if isinstance(polyphonic_notes, list) and isinstance(polyphonic_notes[0], _PolyItem):
+        return polyphonic_notes  # already normalized & sorted
     items: list[_PolyItem] = []
     for raw in polyphonic_notes:
         if isinstance(raw, dict):
@@ -374,13 +376,23 @@ def _cluster_tag(cluster: _OnsetCluster) -> str:
         return "bass"
     if high_count > 0 and low_count == 0:
         return "upper"
-    if low_count > high_count and len(set(cluster.midis)) <= 2:
+    med_midi = float(np.median(cluster.midis))
+    if low_count > 0 and med_midi < (_TEXTURE_OOM_PAH_SPLIT_MIDI + 2):
         return "bass"
+    if high_count >= 2 and med_midi >= (_TEXTURE_OOM_PAH_SPLIT_MIDI + 5):
+        return "upper"
     return "mixed"
 
 
+def prepare_polyphonic_notes(
+    polyphonic_notes: Sequence[PolyphonicNote | dict[str, Any]] | None,
+) -> list[_PolyItem]:
+    """Pre-normalize and sort polyphonic notes once for fast repeated chord texture queries."""
+    return _normalize_poly_notes(polyphonic_notes)
+
+
 def classify_chord_texture(
-    polyphonic_notes: Sequence[PolyphonicNote | dict[str, Any]],
+    polyphonic_notes: Sequence[PolyphonicNote | _PolyItem | dict[str, Any]],
     start_sec: float,
     end_sec: float,
     *,
@@ -476,7 +488,25 @@ def classify_chord_texture(
     cluster_times = np.array([c.time_sec for c in clusters], dtype=np.float64)
     beat_positions = (cluster_times - float(beat_offset_sec)) * beats_per_sec
     beat_dists = np.abs(beat_positions - np.round(beat_positions))
-    offbeat_ratio = float(np.mean(beat_dists > 0.20))
+    offbeat_ratio = float(np.mean(beat_dists > 0.22))
+
+    # Measure true integer-beat coverage & 16th-note syncopation so straight 8th-note
+    # accompaniment (0.0, 0.5, 1.0, 1.5, ...) is NOT misclassified as syncopated.
+    span_start_beat = (float(start_sec) - float(beat_offset_sec)) * beats_per_sec
+    span_end_beat = (float(end_sec) - float(beat_offset_sec)) * beats_per_sec
+    first_int_beat = math.ceil(span_start_beat - 0.15)
+    last_int_beat = math.floor(span_end_beat - 0.15)
+    int_beats = list(range(first_int_beat, last_int_beat + 1))
+    if int_beats:
+        hit_int_beats = sum(
+            1 for b in int_beats if float(np.min(np.abs(beat_positions - b))) <= 0.24
+        )
+        onbeat_coverage = float(hit_int_beats) / float(len(int_beats))
+    else:
+        onbeat_coverage = 1.0 - offbeat_ratio
+
+    half_beat_dists = np.abs(beat_positions * 2.0 - np.round(beat_positions * 2.0)) * 0.5
+    sixteenth_offbeat_ratio = float(np.mean(half_beat_dists > 0.14))
 
     # 1. Bass-vs-upper alternation ('oom_pah')
     tags = [_cluster_tag(c) for c in clusters]
@@ -503,12 +533,12 @@ def classify_chord_texture(
             and not upper_chord_present
         )
         if (
-            (n_clusters >= 3 and alt_transitions >= 2 and alt_ratio >= 0.55)
+            (n_clusters >= 3 and alt_transitions >= 2 and alt_ratio >= 0.45)
             or (
                 n_clusters >= 2
                 and alt_transitions >= 1
                 and upper_chord_present
-                and alt_ratio >= 0.60
+                and alt_ratio >= 0.55
                 and not is_monotonic_asc
             )
         ):
@@ -520,10 +550,8 @@ def classify_chord_texture(
     if onset_density <= 0.80 and mean_note_beats >= 1.60:
         return _TEXTURES["sustain"]
 
-    # 3. Syncopated ('syncopated') vs Arpeggio ('arpeggio') vs Block ('block')
-    if mean_polyphony >= 1.55 and offbeat_ratio >= 0.40:
-        return _TEXTURES["syncopated"]
-
+    # 3. Genuine Syncopation ('syncopated'): off-beat hits skipping strong integer beats,
+    #    or heavy 16th-note syncopated triggers.
     distinct_pcs = len({n.midi % 12 for n in onset_notes})
     distinct_pitches = len({n.midi for n in onset_notes})
     rep_pitches = [float(np.median(c.midis)) for c in clusters]
@@ -532,22 +560,34 @@ def classify_chord_texture(
         / float(max(1, n_clusters - 1))
     )
 
-    if offbeat_ratio >= 0.55 and (
-        mean_polyphony > 1.35 or pitch_motion_ratio < 0.50 or distinct_pitches <= 2
+    is_genuine_syncopation = (
+        (offbeat_ratio >= 0.60 and onbeat_coverage <= 0.55)
+        or (
+            offbeat_ratio >= 0.55
+            and sixteenth_offbeat_ratio >= 0.35
+            and onbeat_coverage <= 0.65
+        )
+    )
+    if is_genuine_syncopation and (
+        mean_polyphony >= 1.45 or pitch_motion_ratio < 0.50 or distinct_pitches <= 2
     ):
         return _TEXTURES["syncopated"]
 
-    if mean_polyphony <= 1.55 and n_clusters >= 3 and (distinct_pcs >= 2 or distinct_pitches >= 3):
-        if offbeat_ratio >= 0.65 and onset_density < 1.75:
-            return _TEXTURES["syncopated"]
-        if pitch_motion_ratio >= 0.45 or distinct_pitches >= 3:
-            return _TEXTURES["arpeggio"]
+    # 4. Arpeggio ('arpeggio'): staggered predominantly single-note chord motion
+    if (
+        mean_polyphony <= 1.55
+        and n_clusters >= 3
+        and (distinct_pcs >= 2 or distinct_pitches >= 3)
+        and (pitch_motion_ratio >= 0.45 or distinct_pitches >= 3)
+    ):
+        return _TEXTURES["arpeggio"]
 
-    if offbeat_ratio >= 0.55:
-        return _TEXTURES["syncopated"]
-
+    # 5. Block ('block'): simultaneous chord clusters on beat/8th pulses
     if max_polyphony >= 2 and onset_density >= 0.75:
         return _TEXTURES["block"]
+
+    if is_genuine_syncopation:
+        return _TEXTURES["syncopated"]
 
     if mean_note_beats >= 1.25:
         return _TEXTURES["sustain"]

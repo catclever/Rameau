@@ -144,7 +144,7 @@ def test_classify_chord_texture_all_five_patterns_and_short_silence() -> None:
     t_oom = classify_chord_texture(oom_pah_notes, 0.0, 2.0, tempo_bpm=tempo)
     assert t_oom == ChordTexture("oom_pah", "低音交替", "低音交替 · 强拍低音 + 弱拍和弦")
 
-    # 5. Syncopated (off-beat chord strums)
+    # 5. Syncopated (off-beat chord strums skipping strong integer beats)
     sync_notes = [
         PolyphonicNote(t, t + 0.22, m, 0.8)
         for t in (0.25, 0.75, 1.25, 1.75)
@@ -152,6 +152,15 @@ def test_classify_chord_texture_all_five_patterns_and_short_silence() -> None:
     ]
     t_sync = classify_chord_texture(sync_notes, 0.0, 2.0, tempo_bpm=tempo)
     assert t_sync == ChordTexture("syncopated", "切分", "切分律动 · 反拍扫弦")
+
+    # 6. Straight 8th-note block chords (hitting BOTH downbeats and half-beats) MUST NOT be syncopated!
+    straight_8th_block = [
+        PolyphonicNote(idx * 0.25, idx * 0.25 + 0.22, m, 0.8)
+        for idx in range(8)
+        for m in (60, 64, 67)
+    ]
+    t_straight_blk = classify_chord_texture(straight_8th_block, 0.0, 2.0, tempo_bpm=tempo)
+    assert t_straight_blk == ChordTexture("block", "柱式", "柱式和弦 · 正拍齐奏")
 
     # Edge cases -> None
     assert classify_chord_texture(block_notes, 0.0, 0.2, tempo_bpm=tempo) is None  # < 0.5 beats

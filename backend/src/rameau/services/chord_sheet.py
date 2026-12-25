@@ -19,6 +19,7 @@ from rameau.engines.arrangement import (
     classify_chord_texture,
     extract_bassline_notes,
     extract_vocal_gap_fills,
+    prepare_polyphonic_notes,
 )
 from rameau.engines.basic_pitch_ext import PolyphonicNote
 from rameau.engines.chordino import ChordSegment
@@ -916,20 +917,21 @@ def _enrich_lines_with_arrangement(
         if beat_offset_sec is not None and math.isfinite(beat_offset_sec)
         else 0.0
     )
+    prepared_poly = prepare_polyphonic_notes(polyphonic_notes) if polyphonic_notes else []
     texture_cache: dict[tuple[float, float], Any] = {}
     enriched: list[SheetLine] = []
 
     for line in lines:
         updated_chords: list[InlineChord] = []
         for ic in line.chords:
-            if polyphonic_notes and ic.chord != "N":
+            if prepared_poly and ic.chord != "N":
                 span_start, span_end = _resolve_inline_chord_span(
                     ic, line.end_sec, timed_chords
                 )
                 cache_key = (round(span_start, 3), round(span_end, 3))
                 if cache_key not in texture_cache:
                     texture_cache[cache_key] = classify_chord_texture(
-                        polyphonic_notes,
+                        prepared_poly,
                         span_start,
                         span_end,
                         tempo_bpm=eff_tempo,
