@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -140,6 +141,87 @@ def _compute_beat_offset(
     return round(offset, 4)
 
 
+def align_bar_phase_to_chords(
+    tempo_bpm: float,
+    raw_beat_offset_sec: float,
+    chords: Sequence[Any],
+    *,
+    beats_per_bar: int = 4,
+) -> float:
+    """Snap downbeat bar phase among beat-grid candidates to align with musical chord changes."""
+    if not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0 or beats_per_bar < 1:
+        return 0.0
+
+    beat_sec = 60.0 / float(tempo_bpm)
+    bar_sec = float(beats_per_bar) * beat_sec
+    if not math.isfinite(bar_sec) or bar_sec <= 0.0:
+        return 0.0
+
+    raw_offset = (
+        float(raw_beat_offset_sec) if math.isfinite(raw_beat_offset_sec) else 0.0
+    )
+    raw_phase = raw_offset % bar_sec
+    if abs(raw_phase - bar_sec) < 1e-6:
+        raw_phase = 0.0
+
+    chord_starts: list[float] = []
+    for item in chords:
+        if isinstance(item, dict):
+            label = str(item.get("chord", "")).strip()
+            start_val = item.get("start_sec")
+            end_val = item.get("end_sec")
+        else:
+            label = str(getattr(item, "chord", "")).strip()
+            start_val = getattr(item, "start_sec", None)
+            end_val = getattr(item, "end_sec", None)
+        if not label or label == "N" or start_val is None:
+            continue
+        start_sec = float(start_val)
+        if not math.isfinite(start_sec) or start_sec < 0.0:
+            continue
+        if end_val is not None:
+            end_sec = float(end_val)
+            if math.isfinite(end_sec) and end_sec <= start_sec:
+                continue
+        chord_starts.append(start_sec)
+
+    if not chord_starts:
+        return round(raw_phase, 4)
+
+    chord_starts.sort()
+    b0 = raw_offset % beat_sec
+    if abs(b0 - beat_sec) < 1e-6:
+        b0 = 0.0
+
+    sigma = 0.22 * beat_sec
+    inv_2var = 0.5 / (sigma * sigma)
+
+    def _score_candidate(cand: float) -> float:
+        total = 0.0
+        for idx, t in enumerate(chord_starts):
+            diff = (t - cand) % bar_sec
+            circ_dist = min(diff, bar_sec - diff)
+            weight = 1.5 if idx == 0 else 1.0
+            total += weight * math.exp(-inv_2var * circ_dist * circ_dist)
+        return total
+
+    best_cand = raw_phase
+    best_score = _score_candidate(raw_phase)
+    for k in range(beats_per_bar):
+        cand_k = (b0 + k * beat_sec) % bar_sec
+        if abs(cand_k - bar_sec) < 1e-6:
+            cand_k = 0.0
+        score = _score_candidate(cand_k)
+        if score > best_score + 1e-9:
+            best_score = score
+            best_cand = cand_k
+
+    aligned = best_cand % bar_sec
+    if abs(aligned - bar_sec) < 1e-6:
+        aligned = 0.0
+    return round(aligned, 4)
+
+
 def estimate_tempo_and_beat_offset(
     audio_path: Path,
     *,
@@ -157,7 +239,7 @@ def estimate_tempo_and_beat_offset(
 
     np = _import_numpy()
     try:
-        y, sr = librosa.load(str(path), sr=22050, mono=True)
+        y, sr = librosa.load(str(path), sr=22050, mono=True, dtype=np.float32)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -205,7 +287,7 @@ def _extract_audio_rhythm_cues(
 
     np = _import_numpy()
     try:
-        y, sr = librosa.load(str(path), sr=22050, mono=True)
+        y, sr = librosa.load(str(path), sr=22050, mono=True, dtype=np.float32)
     except (OSError, RuntimeError, ValueError):
         return [], None, [], None, None
 
@@ -221,14 +303,14 @@ def _extract_audio_rhythm_cues(
             hop_length=_RMS_HOP_LENGTH,
         )
         if rms_matrix.size > 0:
-            rms_vals = np.asarray(rms_matrix[0], dtype=np.float64)
+            rms_vals = np.asarray(rms_matrix[0], dtype=np.float32)
             rms_times = np.asarray(
                 librosa.frames_to_time(
                     np.arange(rms_vals.size),
                     sr=sr,
                     hop_length=_RMS_HOP_LENGTH,
                 ),
-                dtype=np.float64,
+                dtype=np.float32,
             )
     except (RuntimeError, ValueError):
         rms_vals = None
@@ -679,13 +761,13 @@ def segment_pitch_contour(
     # Relative vocal RMS energy gate when audio_path is readable (silences intro/interlude bleed).
     if rms_vals is not None and rms_times is not None and rms_vals.size > 0:
         finite_time_mask = np.isfinite(times)
-        local_rms = np.zeros(n_frames, dtype=np.float64)
+        local_rms = np.zeros(n_frames, dtype=np.float32)
         if bool(np.any(finite_time_mask)):
             local_rms[finite_time_mask] = np.interp(
                 times[finite_time_mask],
                 rms_times,
                 rms_vals,
-            )
+            ).astype(np.float32, copy=False)
         active_rms = local_rms[voiced_mask & np.isfinite(local_rms) & (local_rms > 1e-6)]
         if active_rms.size == 0:
             active_rms = rms_vals[np.isfinite(rms_vals) & (rms_vals > 1e-6)]

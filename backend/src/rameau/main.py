@@ -60,6 +60,7 @@ from rameau.schemas import (
     JobStatus,
     KeySignatureResponse,
     LxSource,
+    LyricsOffsetUpdateRequest,
     LyricsUpdateRequest,
     MatchedSegmentResponse,
     MusicDownloadRequest,
@@ -92,6 +93,7 @@ from rameau.services.audio_io import (
 from rameau.services.chord_sheet import (
     AlignedChordSheet,
     align_chords_and_lyrics,
+    estimate_lrc_vocal_offset,
     parse_chordpro_to_sheet,
     render_chordpro,
     render_html_sheet,
@@ -384,6 +386,58 @@ def _resolve_song_audio_path(cfg: Settings, song: dict[str, Any]) -> Path | None
     return None
 
 
+def _resolve_existing_asset_path(
+    cfg: Settings, song_id: str, asset_type: str
+) -> Path | None:
+    """Resolve an existing song asset path on disk, or return None."""
+    asset = get_asset(cfg.db_path, song_id, asset_type)
+    if asset is None:
+        return None
+    cand = Path(asset["rel_path"])
+    if not cand.is_absolute():
+        cand = cfg.data_dir / cand
+    return cand if cand.is_file() else None
+
+
+def _auto_estimate_and_persist_lrc_offset(
+    cfg: Settings,
+    song_id: str,
+    lrc_asset: dict[str, Any],
+    lrc_text: str,
+    *,
+    vocals_audio_path: Path | None,
+    vocal_pitch_npy: Path | None,
+) -> float:
+    """Estimate and persist auto LRC-to-vocal offset into `lyrics_lrc` asset meta."""
+    lrc_meta = dict(lrc_asset.get("meta") or {})
+    if lrc_meta.get("lyric_offset_manual"):
+        try:
+            return float(lrc_meta.get("lyric_offset_sec") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    if vocals_audio_path is None and vocal_pitch_npy is None:
+        try:
+            return float(lrc_meta.get("lyric_offset_sec") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    estimated = estimate_lrc_vocal_offset(
+        lrc_text,
+        vocals_audio_path=vocals_audio_path,
+        vocal_pitch_npy=vocal_pitch_npy,
+    )
+    lrc_meta["lyric_offset_sec"] = estimated
+    lrc_meta["lyric_offset_auto"] = True
+    upsert_asset(
+        cfg.db_path,
+        song_id=song_id,
+        asset_type="lyrics_lrc",
+        rel_path=lrc_asset["rel_path"],
+        meta=lrc_meta,
+    )
+    return estimated
+
+
 def _guess_audio_media_type(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in _AUDIO_MIME_FALLBACKS:
@@ -473,6 +527,7 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
             if sheet.jianpu_detail_level in {"clean", "detailed"}
             else None
         ),
+        lyric_offset_sec=sheet.lyric_offset_sec,
     )
 
 
@@ -1128,6 +1183,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "pitch_engine": pitch_engine,
             },
         )
+
+        lrc_asset = get_asset(cfg.db_path, song_id, "lyrics_lrc")
+        if lrc_asset is not None and not (lrc_asset.get("meta") or {}).get(
+            "lyric_offset_manual"
+        ):
+            lrc_path = Path(lrc_asset["rel_path"])
+            if not lrc_path.is_absolute():
+                lrc_path = cfg.data_dir / lrc_path
+            if lrc_path.is_file():
+                try:
+                    lrc_text = lrc_path.read_text(encoding="utf-8")
+                except OSError:
+                    lrc_text = ""
+                if lrc_text.strip():
+                    stem_vocals_path = _resolve_existing_asset_path(
+                        cfg, song_id, "stem_vocals"
+                    )
+                    _auto_estimate_and_persist_lrc_offset(
+                        cfg,
+                        song_id,
+                        lrc_asset,
+                        lrc_text,
+                        vocals_audio_path=stem_vocals_path,
+                        vocal_pitch_npy=pitch_path,
+                    )
+
         return RequantizeResponse(
             song_id=song_id,
             detail_level=resolved_detail,
@@ -1189,12 +1270,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError:
             rel_path = f"songs/{song_id}/lyrics.lrc"
 
+        lrc_meta: dict[str, Any] = {
+            "source": "manual_edit",
+            "length": len(payload.lrc_text),
+        }
+        if payload.lyric_offset_sec is not None:
+            lrc_meta["lyric_offset_sec"] = round(float(payload.lyric_offset_sec), 3)
+            lrc_meta["lyric_offset_manual"] = True
+        elif payload.lrc_text.strip():
+            stem_vocals_path = _resolve_existing_asset_path(
+                cfg, song_id, "stem_vocals"
+            )
+            pitch_path = _resolve_existing_asset_path(
+                cfg, song_id, "vocal_pitch_npy"
+            )
+            if stem_vocals_path is not None or pitch_path is not None:
+                lrc_meta["lyric_offset_sec"] = estimate_lrc_vocal_offset(
+                    payload.lrc_text,
+                    vocals_audio_path=stem_vocals_path,
+                    vocal_pitch_npy=pitch_path,
+                )
+                lrc_meta["lyric_offset_auto"] = True
+
         asset = upsert_asset(
             cfg.db_path,
             song_id=song_id,
             asset_type="lyrics_lrc",
             rel_path=rel_path,
-            meta={"source": "manual_edit", "length": len(payload.lrc_text)},
+            meta=lrc_meta,
+        )
+        return AssetResponse(**asset)
+
+    @api.patch("/songs/{song_id}/lyrics-offset", response_model=AssetResponse, tags=["songs"])
+    def update_song_lyrics_offset(
+        song_id: str,
+        payload: LyricsOffsetUpdateRequest,
+    ) -> AssetResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        lrc_asset = get_asset(cfg.db_path, song_id, "lyrics_lrc")
+        if lrc_asset is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Lyrics are not available for song '{song_id}'.",
+            )
+
+        meta = dict(lrc_asset.get("meta") or {})
+        meta["lyric_offset_sec"] = round(float(payload.lyric_offset_sec), 3)
+        meta["lyric_offset_manual"] = bool(payload.manual)
+        asset = upsert_asset(
+            cfg.db_path,
+            song_id=song_id,
+            asset_type="lyrics_lrc",
+            rel_path=lrc_asset["rel_path"],
+            meta=meta,
         )
         return AssetResponse(**asset)
 
@@ -1323,6 +1457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 capo=payload.capo,
                 duration_sec=payload.duration_sec,
                 line_start_snap_sec=payload.line_start_snap_sec,
+                lyric_offset_sec=payload.lyric_offset_sec,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -1341,6 +1476,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         semitone_shift: int = Query(default=0, ge=-12, le=12),
         capo: int = Query(default=0, ge=0, le=7),
         line_start_snap_sec: float = Query(default=0.12, ge=0.0, le=0.5),
+        lyric_offset_sec: float | None = Query(default=None, ge=-15.0, le=15.0),
         sheet_format: SheetFormat = Query(default="json", alias="format"),
     ) -> AlignedChordSheetResponse | PlainTextResponse | HTMLResponse:
         song = get_song_detail(cfg.db_path, song_id)
@@ -1471,6 +1607,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                     melody_notes = None
 
+        effective_lyric_offset = 0.0
+        if lyric_offset_sec is not None:
+            effective_lyric_offset = float(lyric_offset_sec)
+        elif lrc_asset is not None and lrc_text:
+            lrc_meta = dict(lrc_asset.get("meta") or {})
+            raw_lrc_offset = lrc_meta.get("lyric_offset_sec")
+            if raw_lrc_offset is not None:
+                try:
+                    effective_lyric_offset = float(raw_lrc_offset)
+                except (TypeError, ValueError):
+                    effective_lyric_offset = 0.0
+            elif not lrc_meta.get("lyric_offset_manual") and not lrc_meta.get(
+                "lyric_offset_auto"
+            ):
+                stem_vocals_path = _resolve_existing_asset_path(
+                    cfg, song_id, "stem_vocals"
+                )
+                pitch_path = _resolve_existing_asset_path(
+                    cfg, song_id, "vocal_pitch_npy"
+                )
+                if stem_vocals_path is not None or pitch_path is not None:
+                    effective_lyric_offset = _auto_estimate_and_persist_lrc_offset(
+                        cfg,
+                        song_id,
+                        lrc_asset,
+                        lrc_text,
+                        vocals_audio_path=stem_vocals_path,
+                        vocal_pitch_npy=pitch_path,
+                    )
+
         original_key_raw = payload.get("original_key") or song.get("original_key")
         original_key = str(original_key_raw).strip() if original_key_raw else None
         raw_duration = payload.get("duration_sec")
@@ -1490,6 +1656,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             beat_offset_sec=beat_offset_sec,
             time_signature=time_signature or "4/4",
             jianpu_detail_level=jianpu_detail_level,
+            lyric_offset_sec=effective_lyric_offset,
         )
 
         audio_src: str | None = None

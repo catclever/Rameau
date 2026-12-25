@@ -290,6 +290,7 @@ export interface AlignedChordSheetResponse {
   time_signature?: string | null;
   beat_offset_sec?: number | null;
   jianpu_detail_level?: JianpuDetailLevel | null;
+  lyric_offset_sec?: number;
 }
 
 export interface FretboardVoicingResponse {

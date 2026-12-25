@@ -167,6 +167,7 @@ export async function getSongSheet(
     semitone_shift?: number;
     capo?: number;
     line_start_snap_sec?: number;
+    lyric_offset_sec?: number;
   },
 ): Promise<AlignedChordSheetResponse> {
   const params = new URLSearchParams({
@@ -176,6 +177,9 @@ export async function getSongSheet(
   });
   if (options?.line_start_snap_sec !== undefined) {
     params.set("line_start_snap_sec", String(options.line_start_snap_sec));
+  }
+  if (options?.lyric_offset_sec !== undefined) {
+    params.set("lyric_offset_sec", String(options.lyric_offset_sec));
   }
   return requestJson<AlignedChordSheetResponse>(
     `/songs/${encodeURIComponent(songId)}/sheet?${params.toString()}`,
@@ -243,6 +247,24 @@ export async function updateSongLyrics(
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lrc_text: lrcText }),
+    },
+  );
+}
+
+export async function updateSongLyricsOffset(
+  songId: string,
+  lyricOffsetSec: number,
+  manual = true,
+): Promise<AssetResponse> {
+  return requestJson<AssetResponse>(
+    `/songs/${encodeURIComponent(songId)}/lyrics-offset`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        lyric_offset_sec: lyricOffsetSec,
+        manual,
+      }),
     },
   );
 }

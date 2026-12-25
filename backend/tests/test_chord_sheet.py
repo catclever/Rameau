@@ -13,10 +13,11 @@ from fastapi.testclient import TestClient
 
 from rameau.config import Settings
 from rameau.engines.chordino import ChordSegment
-from rameau.engines.quantizer import NoteEvent
+from rameau.engines.quantizer import NoteEvent, align_bar_phase_to_chords
 from rameau.main import create_app
 from rameau.services.chord_sheet import (
     align_chords_and_lyrics,
+    estimate_lrc_vocal_offset,
     parse_lrc,
     render_chordpro,
     render_html_sheet,
@@ -767,8 +768,8 @@ def test_barlines_and_trailing_interlude_splitting_with_chords_beat_metadata(
                     "beat_offset_sec": 0.5,
                     "time_signature": "4/4",
                     "chords": [
-                        {"start_sec": 0.0, "end_sec": 4.0, "chord": "C"},
-                        {"start_sec": 4.0, "end_sec": 8.0, "chord": "G"},
+                        {"start_sec": 0.5, "end_sec": 4.5, "chord": "C"},
+                        {"start_sec": 4.5, "end_sec": 8.0, "chord": "G"},
                     ],
                 }
             ),
@@ -780,7 +781,7 @@ def test_barlines_and_trailing_interlude_splitting_with_chords_beat_metadata(
             asset_type="chords_json",
             rel_path=f"songs/{sid}/chords.json",
         )
-        (sdir / "lyrics.lrc").write_text("[00:00.00]Line one\n[00:04.00]Line two\n", encoding="utf-8")
+        (sdir / "lyrics.lrc").write_text("[00:00.50]Line one\n[00:04.50]Line two\n", encoding="utf-8")
         upsert_asset(
             settings.db_path,
             song_id=sid,
@@ -799,4 +800,138 @@ def test_barlines_and_trailing_interlude_splitting_with_chords_beat_metadata(
         assert body["lines"][0]["barlines"] == [
             {"time_sec": 0.5, "bar_number": 1},
             {"time_sec": 2.5, "bar_number": 2},
+            {"time_sec": 4.5, "bar_number": 3},
         ]
+
+
+def test_align_bar_phase_to_chords_snaps_bar2_back_to_bar1() -> None:
+    # Live song case: librosa beat_track picked Bar 2 (1.904s) at ~112.36 BPM (bar_sec ≈ 2.136s),
+    # while Chordino chord changes sit cleanly on 0.302s + k * 2.136s.
+    chords = [
+        ChordSegment(0.00, 0.46, "N"),
+        ChordSegment(0.46, 2.32, "C"),
+        ChordSegment(2.32, 6.60, "G7"),
+        ChordSegment(6.60, 11.15, "G7"),
+        ChordSegment(11.15, 17.28, "F6"),
+        ChordSegment(17.28, 21.64, "C"),
+        ChordSegment(21.64, 25.91, "G7"),
+        ChordSegment(25.91, 30.00, "G7"),
+    ]
+    aligned = align_bar_phase_to_chords(112.36, 1.904, chords, beats_per_bar=4)
+    assert aligned == pytest.approx(0.302, abs=0.01)
+
+    # Empty or N-only chords preserve raw_beat_offset_sec % bar_sec.
+    bar_sec = 4.0 * 60.0 / 112.36
+    assert align_bar_phase_to_chords(112.36, 1.904, []) == pytest.approx(1.904 % bar_sec, abs=1e-4)
+    assert align_bar_phase_to_chords(
+        112.36, 1.904, [ChordSegment(0.0, 5.0, "N")]
+    ) == pytest.approx(1.904 % bar_sec, abs=1e-4)
+
+    # align_chords_and_lyrics applies downbeat phase alignment so M5 lands ~8.85s.
+    # When the first chord starts at <= 0.302s, M1..M4 all appear inside the 4-bar Intro.
+    lrc = "[00:08.07]I am the music man\n[00:13.00]I come from down your way\n"
+    intro_aligned_chords = [ChordSegment(0.28, 2.32, "C"), *chords[2:]]
+    sheet = align_chords_and_lyrics(
+        intro_aligned_chords,
+        lrc,
+        title="Music Man",
+        original_key="C Major",
+        tempo_bpm=112.36,
+        beat_offset_sec=1.904,
+        time_signature="4/4",
+        duration_sec=30.0,
+    )
+    assert sheet.beat_offset_sec == pytest.approx(0.302, abs=0.01)
+    assert sheet.lines[0].kind == "instrumental"
+    assert sheet.lines[0].label == "Intro"
+    intro_bars = [(b.bar_number, b.time_sec) for b in sheet.lines[0].barlines]
+    assert [num for num, _t in intro_bars] == [1, 2, 3, 4]
+    assert intro_bars[0][1] == pytest.approx(0.302, abs=0.01)
+    lyric_0_bars = [(b.bar_number, b.time_sec) for b in sheet.lines[1].barlines]
+    assert lyric_0_bars[0][0] == 5
+    assert lyric_0_bars[0][1] == pytest.approx(8.846, abs=0.02)
+
+
+def test_estimate_lrc_vocal_offset_and_lyric_offset_application(tmp_path: Path) -> None:
+    import math
+    import wave
+
+    np = pytest.importorskip("numpy")
+
+    # 1. Synthetic pitch contour: 0..8.0s silent, singing 8.0..11.0s, 13.0..16.0s, 18.5..22.0s.
+    times = np.arange(2400, dtype=np.float32) * 0.01
+    freqs = np.zeros_like(times)
+    for start_s, end_s in ((8.0, 11.0), (13.0, 16.0), (18.5, 22.0)):
+        mask = (times >= start_s) & (times <= end_s)
+        freqs[mask] = 261.63
+    confs = np.where(freqs > 0.0, 0.95, 0.0).astype(np.float32)
+    contour = np.column_stack((times, freqs, confs))
+    pitch_path = tmp_path / "vocal_pitch.npy"
+    np.save(pitch_path, contour)
+
+    lagging_lrc = (
+        "[00:09.421]I am the music man\n"
+        "[00:14.350]I come from down your way\n"
+        "[00:19.850]And I can play\n"
+    )
+    est_pitch = estimate_lrc_vocal_offset(lagging_lrc, vocal_pitch_npy=pitch_path)
+    assert -1.55 <= est_pitch <= -1.20
+
+    # 2. Synthetic vocals.wav with identical active spans also detects ~-1.35s lag.
+    sr = 8000
+    total_samples = 24 * sr
+    samples = np.zeros(total_samples, dtype=np.float32)
+    for start_s, end_s in ((8.0, 11.0), (13.0, 16.0), (18.5, 22.0)):
+        s_idx = int(start_s * sr)
+        e_idx = int(end_s * sr)
+        t_arr = np.arange(e_idx - s_idx, dtype=np.float32) / float(sr)
+        samples[s_idx:e_idx] = 0.25 * np.sin(2.0 * math.pi * 261.63 * t_arr)
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    wav_path = tmp_path / "vocals.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    est_wav = estimate_lrc_vocal_offset(lagging_lrc, vocals_audio_path=wav_path)
+    assert -1.55 <= est_wav <= -1.20
+
+    # 3. Already-aligned LRC returns 0.0.
+    aligned_lrc = (
+        "[00:08.00]I am the music man\n"
+        "[00:13.00]I come from down your way\n"
+        "[00:18.50]And I can play\n"
+    )
+    assert estimate_lrc_vocal_offset(aligned_lrc, vocal_pitch_npy=pitch_path) == 0.0
+    assert estimate_lrc_vocal_offset(aligned_lrc, vocals_audio_path=wav_path) == 0.0
+
+    # 4. align_chords_and_lyrics shifts LRC lines by lyric_offset_sec (clamped >= 0.0).
+    chords = [
+        ChordSegment(0.3, 8.0, "C"),
+        ChordSegment(8.0, 13.0, "G7"),
+        ChordSegment(13.0, 22.0, "C"),
+    ]
+    sheet = align_chords_and_lyrics(
+        chords,
+        lagging_lrc,
+        title="Music Man",
+        original_key="C Major",
+        duration_sec=24.0,
+        lyric_offset_sec=-1.35,
+    )
+    assert sheet.lyric_offset_sec == -1.35
+    lyric_rows = [line for line in sheet.lines if line.kind == "lyric"]
+    assert lyric_rows[0].start_sec == pytest.approx(8.071, abs=1e-3)
+    assert lyric_rows[1].start_sec == pytest.approx(13.0, abs=1e-3)
+
+    # Large negative offset clamps timestamps cleanly at >= 0.0.
+    clamped_sheet = align_chords_and_lyrics(
+        chords,
+        "[00:01.00]Early line\n[00:05.00]Second line\n",
+        lyric_offset_sec=-3.0,
+        duration_sec=10.0,
+    )
+    clamped_rows = [line for line in clamped_sheet.lines if line.kind == "lyric"]
+    assert clamped_rows[0].start_sec == 0.0
+    assert clamped_rows[1].start_sec == 2.0

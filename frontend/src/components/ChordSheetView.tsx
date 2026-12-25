@@ -5,6 +5,7 @@ import {
   Eye,
   Loader2,
   Music2,
+  RotateCcw,
   ScrollText,
   Sparkles,
 } from "lucide-react";
@@ -13,6 +14,7 @@ import {
   requantizeSong,
   resolveApiError,
   updateSongLyrics,
+  updateSongLyricsOffset,
 } from "../api/client";
 import type {
   AlignedChordSheetResponse,
@@ -56,6 +58,18 @@ function parseBeatsPerBar(timeSignature: string | null | undefined): number {
   const parts = timeSignature.trim().split("/");
   const num = Number.parseInt(parts[0] ?? "", 10);
   return Number.isFinite(num) && num >= 1 && num <= 12 ? num : 4;
+}
+
+function formatLyricOffset(sec: number): string {
+  if (!Number.isFinite(sec) || Math.abs(sec) < 0.005) {
+    return "0.0s";
+  }
+  const rounded = Math.round(sec * 100) / 100;
+  const sign = rounded > 0 ? "+" : "";
+  if (Math.abs(Math.round(rounded * 10) - rounded * 10) < 1e-6) {
+    return `${sign}${rounded.toFixed(1)}s`;
+  }
+  return `${sign}${rounded.toFixed(2)}s`;
 }
 
 function computeBeatTicks(
@@ -292,6 +306,7 @@ export function ChordSheetView({
   const [autoScroll, setAutoScroll] = useState(true);
   const [requantizingLevel, setRequantizingLevel] =
     useState<JianpuDetailLevel | null>(null);
+  const [updatingLyricOffset, setUpdatingLyricOffset] = useState(false);
 
   // Export menu state
   const [exportOpen, setExportOpen] = useState(false);
@@ -474,6 +489,25 @@ export function ChordSheetView({
 
   const currentDetailLevel: JianpuDetailLevel =
     sheet?.jianpu_detail_level === "detailed" ? "detailed" : "clean";
+  const currentLyricOffset = sheet?.lyric_offset_sec ?? 0;
+
+  const handleLyricOffsetChange = async (nextOffset: number) => {
+    if (updatingLyricOffset) return;
+    const clamped = Math.max(
+      -15,
+      Math.min(15, Math.round(nextOffset * 100) / 100),
+    );
+    setUpdatingLyricOffset(true);
+    try {
+      await updateSongLyricsOffset(songId, clamped, true);
+      await onLyricsUpdated();
+      onAnnounce(`已将歌词时间偏移调整为 ${formatLyricOffset(clamped)}`);
+    } catch (err) {
+      onAnnounce(resolveApiError(err));
+    } finally {
+      setUpdatingLyricOffset(false);
+    }
+  };
 
   const handleRequantize = async (level: JianpuDetailLevel) => {
     if (requantizingLevel || level === currentDetailLevel) return;
@@ -1169,8 +1203,61 @@ export function ChordSheetView({
           )}
         </div>
 
-        {/* Right: Edit LRC + Export Dropdown */}
-        <div className="flex items-center gap-2">
+        {/* Right: Lyric Offset Micro-Control + Edit LRC + Export Dropdown */}
+        <div className="flex flex-wrap items-center gap-2">
+          {isAudioSong && sheet.has_lyrics && (
+            <div
+              role="group"
+              aria-label="歌词偏移微调"
+              className="inline-flex items-center gap-1 rounded-full border border-stone bg-paper px-2 py-0.5 text-[11px]"
+            >
+              <span className="text-muted">歌词偏移</span>
+              <button
+                type="button"
+                disabled={updatingLyricOffset || currentLyricOffset <= -15}
+                onClick={() =>
+                  void handleLyricOffsetChange(currentLyricOffset - 0.2)
+                }
+                title="歌词提前 0.2 秒"
+                className="rounded px-1 font-mono text-ink hover:bg-panel hover:text-burgundy disabled:opacity-40 transition-colors"
+              >
+                -0.2s
+              </button>
+              <span
+                className={`min-w-[3.2rem] text-center font-mono font-medium tabular-nums ${
+                  Math.abs(currentLyricOffset) >= 0.005
+                    ? "text-burgundy"
+                    : "text-muted"
+                }`}
+              >
+                {formatLyricOffset(currentLyricOffset)}
+              </span>
+              <button
+                type="button"
+                disabled={updatingLyricOffset || currentLyricOffset >= 15}
+                onClick={() =>
+                  void handleLyricOffsetChange(currentLyricOffset + 0.2)
+                }
+                title="歌词延后 0.2 秒"
+                className="rounded px-1 font-mono text-ink hover:bg-panel hover:text-burgundy disabled:opacity-40 transition-colors"
+              >
+                +0.2s
+              </button>
+              {Math.abs(currentLyricOffset) >= 0.005 && (
+                <button
+                  type="button"
+                  disabled={updatingLyricOffset}
+                  onClick={() => void handleLyricOffsetChange(0)}
+                  title="重置歌词偏移为 0.0s"
+                  aria-label="重置歌词偏移"
+                  className="ml-0.5 inline-flex items-center justify-center rounded-full p-0.5 text-muted hover:bg-panel hover:text-burgundy disabled:opacity-40 transition-colors"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
           {isAudioSong && (
             <button
               type="button"

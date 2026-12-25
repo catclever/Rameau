@@ -12,10 +12,11 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from rameau.engines.chordino import ChordSegment
-from rameau.engines.quantizer import NoteEvent
+from rameau.engines.quantizer import NoteEvent, align_bar_phase_to_chords
 from rameau.services.chordpro import parse_chordpro_header
 from rameau.services.jianpu import (
     JianpuNote,
@@ -159,6 +160,7 @@ class AlignedChordSheet:
     time_signature: str | None = None
     beat_offset_sec: float | None = None
     jianpu_detail_level: str | None = None
+    lyric_offset_sec: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +273,239 @@ def parse_lrc(
         )
 
     return headers, parsed_lines
+
+
+def _build_vocal_activity_envelope(
+    *,
+    vocals_audio_path: Path | None,
+    vocal_pitch_npy: Path | None,
+    dt: float,
+) -> Any | None:
+    """Build a 20Hz (`dt=0.05s`) float32 vocal activity envelope in `[0, 1]` lazily."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+
+    if vocals_audio_path is not None:
+        audio_path = Path(vocals_audio_path)
+        if audio_path.is_file():
+            rms_vals: list[float] = []
+            loaded = False
+            try:
+                import soundfile as sf
+
+                with sf.SoundFile(str(audio_path)) as sf_handle:
+                    sr = int(sf_handle.samplerate)
+                    if sr > 0:
+                        hop = max(1, round(sr * dt))
+                        for block in sf_handle.blocks(
+                            blocksize=hop, dtype="float32", always_2d=True
+                        ):
+                            if block.size == 0:
+                                continue
+                            mono = (
+                                block.mean(axis=1, dtype=np.float32)
+                                if block.shape[1] > 1
+                                else block[:, 0]
+                            )
+                            rms_vals.append(float(np.sqrt(np.mean(mono * mono))))
+                        loaded = True
+            except (ImportError, OSError, RuntimeError, ValueError):
+                loaded = False
+
+            if not loaded:
+                try:
+                    import librosa
+
+                    y, sr = librosa.load(
+                        str(audio_path), sr=16000, mono=True, dtype=np.float32
+                    )
+                    if y.size > 0 and sr > 0:
+                        hop = max(1, round(sr * dt))
+                        n_frames = (int(y.size) + hop - 1) // hop
+                        for i in range(n_frames):
+                            seg = y[i * hop : (i + 1) * hop]
+                            if seg.size > 0:
+                                rms_vals.append(float(np.sqrt(np.mean(seg * seg))))
+                except (ImportError, OSError, RuntimeError, ValueError):
+                    rms_vals = []
+
+            if rms_vals:
+                rms_arr = np.asarray(rms_vals, dtype=np.float32)
+                active_rms = rms_arr[np.isfinite(rms_arr) & (rms_arr > 1e-4)]
+                if active_rms.size > 0:
+                    p90_active = float(np.percentile(active_rms, 90.0))
+                    thresh = 0.10 * p90_active
+                    return (rms_arr > thresh).astype(np.float32)
+
+    if vocal_pitch_npy is not None:
+        pitch_path = Path(vocal_pitch_npy)
+        if pitch_path.is_file():
+            try:
+                contour = np.load(pitch_path, allow_pickle=False)
+            except (OSError, ValueError):
+                return None
+            if (
+                hasattr(contour, "ndim")
+                and contour.ndim == 2
+                and contour.shape[1] >= 2
+                and contour.shape[0] > 0
+            ):
+                times = contour[:, 0]
+                freqs = contour[:, 1]
+                voiced = (
+                    np.isfinite(times)
+                    & np.isfinite(freqs)
+                    & (times >= 0.0)
+                    & (freqs > 0.0)
+                )
+                if bool(np.any(voiced)):
+                    voiced_times = times[voiced]
+                    max_t = float(np.max(voiced_times))
+                    n_bins = max(1, math.ceil(max_t / dt) + 1)
+                    v_env = np.zeros(n_bins, dtype=np.float32)
+                    indices = np.clip((voiced_times / dt).astype(np.int64), 0, n_bins - 1)
+                    v_env[indices] = 1.0
+                    return v_env
+
+    return None
+
+
+def estimate_lrc_vocal_offset(
+    lrc_text: str,
+    *,
+    vocals_audio_path: Path | None = None,
+    vocal_pitch_npy: Path | None = None,
+    max_shift_sec: float = 5.0,
+    step_sec: float = 0.05,
+) -> float:
+    """Estimate global LRC timestamp drift against vocal activity in `[-max_shift_sec, +max_shift_sec]`."""
+    if not lrc_text or not lrc_text.strip():
+        return 0.0
+    if not math.isfinite(max_shift_sec) or max_shift_sec <= 0.0:
+        return 0.0
+    if not math.isfinite(step_sec) or step_sec <= 0.0:
+        return 0.0
+
+    _headers, lrc_lines = parse_lrc(lrc_text)
+    sung_lines = [
+        line for line in lrc_lines if not line.is_metadata and line.text.strip()
+    ]
+    if len(sung_lines) < 2:
+        return 0.0
+
+    dt = 0.05
+    v_raw = _build_vocal_activity_envelope(
+        vocals_audio_path=vocals_audio_path,
+        vocal_pitch_npy=vocal_pitch_npy,
+        dt=dt,
+    )
+    if v_raw is None or int(v_raw.size) == 0 or float(v_raw.sum()) <= 0.0:
+        return 0.0
+
+    import numpy as np
+
+    last_lrc_end = max(
+        (line.end_sec if line.end_sec is not None else line.start_sec + 3.0)
+        for line in sung_lines
+    )
+    max_t = max(float(v_raw.size) * dt, last_lrc_end + max_shift_sec + 1.0)
+    n_bins = max(int(v_raw.size), math.ceil(max_t / dt) + 1)
+
+    if int(v_raw.size) < n_bins:
+        v_env = np.zeros(n_bins, dtype=np.float32)
+        v_env[: int(v_raw.size)] = v_raw
+    else:
+        v_env = v_raw[:n_bins]
+
+    l_env = np.zeros(n_bins, dtype=np.float32)
+    for idx, line in enumerate(sung_lines):
+        t_start = line.start_sec
+        t_next = (
+            sung_lines[idx + 1].start_sec
+            if idx + 1 < len(sung_lines)
+            else (line.end_sec if line.end_sec is not None else t_start + 3.0)
+        )
+        t_span_end = min(t_next, t_start + 3.0)
+        b0 = max(0, min(n_bins, round(t_start / dt)))
+        b1 = max(b0, min(n_bins, round(t_span_end / dt)))
+        if b1 > b0:
+            l_env[b0:b1] = np.maximum(l_env[b0:b1], 1.0)
+
+        if idx == 0:
+            is_after_silence = True
+        else:
+            prev = sung_lines[idx - 1]
+            prev_eff_end = (
+                prev.end_sec
+                if (prev.end_sec is not None and prev.end_sec < t_start)
+                else min(t_start, prev.start_sec + 3.0)
+            )
+            is_after_silence = (t_start - prev_eff_end) >= 2.0
+
+        if is_after_silence:
+            anchor_end = min(t_span_end, t_start + 0.5)
+            ab1 = max(b0, min(n_bins, round(anchor_end / dt)))
+            if ab1 > b0:
+                l_env[b0:ab1] += 2.0
+
+    if float(l_env.sum()) <= 0.0:
+        return 0.0
+
+    sustained_v = v_env * (
+        np.convolve(v_env, np.ones(4, dtype=np.float32), mode="same") >= 3.0
+    ).astype(np.float32)
+    sustained_cumsum = np.concatenate(
+        (np.zeros(1, dtype=np.float32), np.cumsum(sustained_v, dtype=np.float32))
+    )
+    first_sung_start = sung_lines[0].start_sec
+
+    def _score_delta(delta: float) -> float:
+        shift_bins = round(delta / dt)
+        if shift_bins == 0:
+            overlap = float(np.dot(v_env, l_env))
+        elif shift_bins > 0:
+            if shift_bins >= n_bins:
+                overlap = 0.0
+            else:
+                overlap = float(np.dot(v_env[shift_bins:], l_env[: n_bins - shift_bins]))
+        else:
+            neg = -shift_bins
+            if neg >= n_bins:
+                overlap = 0.0
+            else:
+                overlap = float(np.dot(v_env[: n_bins - neg], l_env[neg:]))
+
+        first_shifted = max(0.0, first_sung_start + delta)
+        first_bin = max(0, min(n_bins, round(first_shifted / dt)))
+        pre_vocal_bins = float(sustained_cumsum[first_bin])
+        return overlap - 2.0 * pre_vocal_bins
+
+    score_zero = _score_delta(0.0)
+    best_delta = 0.0
+    best_score = score_zero
+
+    num_steps = max(1, round((2.0 * max_shift_sec) / step_sec))
+    for step_idx in range(num_steps + 1):
+        cand_delta = round(-max_shift_sec + step_idx * step_sec, 4)
+        if cand_delta > max_shift_sec + 1e-6:
+            break
+        score = _score_delta(cand_delta)
+        if score > best_score + 1e-9:
+            best_score = score
+            best_delta = cand_delta
+
+    best_rounded = round(best_delta, 2)
+    if abs(best_rounded) < 0.20:
+        return 0.0
+    if score_zero <= 0.0:
+        if best_score > score_zero + 1e-6 and best_score > 0.0:
+            return best_rounded
+        return 0.0
+    if best_score >= score_zero * 1.12:
+        return best_rounded
+    return 0.0
 
 
 def _extract_raw_chords(
@@ -611,6 +846,7 @@ def align_chords_and_lyrics(
     beat_offset_sec: float | None = None,
     time_signature: str | None = "4/4",
     jianpu_detail_level: str | None = None,
+    lyric_offset_sec: float = 0.0,
 ) -> AlignedChordSheet:
     """Align timestamped chord segments with optional LRC lyrics into a structured chord sheet."""
     if capo < 0:
@@ -647,10 +883,37 @@ def align_chords_and_lyrics(
     target_chords = [c.target_chord for c in timed_chords if c.target_chord != "N"]
     capo_recs = recommend_capo(target_chords, target_key)
 
+    resolved_lyric_offset = (
+        round(float(lyric_offset_sec), 4)
+        if math.isfinite(lyric_offset_sec)
+        else 0.0
+    )
     lrc_tags: dict[str, str] = {}
     lrc_lines: list[LrcLine] = []
     if lrc_text and lrc_text.strip():
         lrc_tags, lrc_lines = parse_lrc(lrc_text, duration_sec=duration_sec)
+        if abs(resolved_lyric_offset) > 1e-6 and lrc_lines:
+            max_dur = round(float(duration_sec), 4) if duration_sec is not None else None
+            shifted_lines: list[LrcLine] = []
+            for line in lrc_lines:
+                new_start = round(max(0.0, line.start_sec + resolved_lyric_offset), 4)
+                if line.end_sec is not None:
+                    new_end = round(
+                        max(new_start, line.end_sec + resolved_lyric_offset), 4
+                    )
+                    if max_dur is not None:
+                        new_end = max(new_start, min(max_dur, new_end))
+                else:
+                    new_end = None
+                shifted_lines.append(
+                    LrcLine(
+                        start_sec=new_start,
+                        end_sec=new_end,
+                        text=line.text,
+                        is_metadata=line.is_metadata,
+                    )
+                )
+            lrc_lines = shifted_lines
 
     clean_title = title.strip() if title and title.strip() else "Untitled"
     if clean_title == "Untitled" and lrc_tags.get("ti"):
@@ -681,6 +944,18 @@ def align_chords_and_lyrics(
         if beat_offset_sec is not None and math.isfinite(beat_offset_sec)
         else (0.0 if resolved_tempo_bpm is not None else None)
     )
+    if (
+        resolved_tempo_bpm is not None
+        and beat_offset_sec is not None
+        and math.isfinite(beat_offset_sec)
+        and timed_chords
+    ):
+        resolved_beat_offset = align_bar_phase_to_chords(
+            resolved_tempo_bpm,
+            float(beat_offset_sec),
+            timed_chords,
+            beats_per_bar=_parse_beats_per_bar(resolved_time_sig),
+        )
 
     if not sung_lines:
         non_n = [c for c in timed_chords if c.chord != "N"]
@@ -721,6 +996,7 @@ def align_chords_and_lyrics(
             time_signature=resolved_time_sig,
             beat_offset_sec=resolved_beat_offset,
             jianpu_detail_level=jianpu_detail_level,
+            lyric_offset_sec=resolved_lyric_offset,
         )
 
     sheet_lines: list[SheetLine] = []
@@ -1001,6 +1277,7 @@ def align_chords_and_lyrics(
         time_signature=resolved_time_sig,
         beat_offset_sec=resolved_beat_offset,
         jianpu_detail_level=jianpu_detail_level,
+        lyric_offset_sec=resolved_lyric_offset,
     )
 
 

@@ -67,6 +67,14 @@ class LyricsUpdateRequest(BaseModel):
     """Request payload for PUT /api/v1/songs/{song_id}/lyrics."""
 
     lrc_text: str
+    lyric_offset_sec: float | None = Field(default=None, ge=-15.0, le=15.0)
+
+
+class LyricsOffsetUpdateRequest(BaseModel):
+    """Request payload for PATCH /api/v1/songs/{song_id}/lyrics-offset."""
+
+    lyric_offset_sec: float = Field(..., ge=-15.0, le=15.0)
+    manual: bool = True
 
 
 class RequantizeRequest(BaseModel):
@@ -316,6 +324,7 @@ class AlignSheetRequest(BaseModel):
     capo: int = Field(default=0, ge=0, le=7)
     duration_sec: float | None = Field(default=None, ge=0.0)
     line_start_snap_sec: float = Field(default=0.12, ge=0.0, le=0.5)
+    lyric_offset_sec: float = Field(default=0.0, ge=-15.0, le=15.0)
     audio_src: str | None = None
     format: SheetFormat = "json"
 
@@ -393,6 +402,7 @@ class AlignedChordSheetResponse(BaseModel):
     time_signature: str | None = None
     beat_offset_sec: float | None = None
     jianpu_detail_level: JianpuDetailLevel | None = None
+    lyric_offset_sec: float = 0.0
 
 
 class JianpuExtractResponse(BaseModel):

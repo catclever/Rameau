@@ -819,3 +819,174 @@ def test_requantize_endpoint_real_contour_clean_vs_detailed(tmp_path: Path) -> N
         )
         assert res_detailed.status_code == 200, res_detailed.text
         assert res_detailed.json()["note_count"] == 3
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("numpy") is None,
+    reason="numpy is required for vocal_pitch.npy serialization",
+)
+def test_lyrics_offset_auto_estimation_and_patch_endpoint(tmp_path: Path) -> None:
+    import numpy as np
+
+    settings = _make_settings(tmp_path)
+    settings.ensure_dirs()
+    init_db(settings.db_path)
+    app = create_app(settings)
+
+    song, _job = create_audio_song(
+        settings.db_path,
+        title="Offset Auto Align",
+        artist="Tester",
+        source_ref="/tmp/offset_auto.wav",
+    )
+    sid = song["id"]
+    sdir = settings.songs_dir / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    update_song_status(settings.db_path, sid, status="ready", original_key="C Major")
+
+    (sdir / "chords.json").write_text(
+        json.dumps(
+            {
+                "original_key": "C Major",
+                "duration_sec": 18.0,
+                "engine": "chordino",
+                "tempo_bpm": 112.36,
+                "beat_offset_sec": 1.904,
+                "time_signature": "4/4",
+                "chords": [
+                    {"start_sec": 0.46, "end_sec": 2.32, "chord": "C"},
+                    {"start_sec": 2.32, "end_sec": 6.60, "chord": "G7"},
+                    {"start_sec": 6.60, "end_sec": 11.15, "chord": "G7"},
+                    {"start_sec": 11.15, "end_sec": 18.0, "chord": "F6"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    upsert_asset(
+        settings.db_path,
+        song_id=sid,
+        asset_type="chords_json",
+        rel_path=f"songs/{sid}/chords.json",
+    )
+
+    # LRC is ~1.35s late compared to vocal activity (8.0..11.0s and 13.0..16.0s).
+    (sdir / "lyrics.lrc").write_text(
+        "[00:09.421]I am the music man\n[00:14.350]I come from down your way\n",
+        encoding="utf-8",
+    )
+    upsert_asset(
+        settings.db_path,
+        song_id=sid,
+        asset_type="lyrics_lrc",
+        rel_path=f"songs/{sid}/lyrics.lrc",
+        meta={"source": "lx_lyric"},
+    )
+
+    times = np.arange(1800, dtype=np.float32) * 0.01
+    freqs = np.zeros_like(times)
+    freqs[(times >= 8.0) & (times <= 11.0)] = 261.63
+    freqs[(times >= 13.0) & (times <= 16.0)] = 293.66
+    confs = np.where(freqs > 0.0, 0.94, 0.0).astype(np.float32)
+    save_pitch_contour(sdir / "vocal_pitch.npy", np.column_stack((times, freqs, confs)))
+    upsert_asset(
+        settings.db_path,
+        song_id=sid,
+        asset_type="vocal_pitch_npy",
+        rel_path=f"songs/{sid}/vocal_pitch.npy",
+        meta={"engine": "crepe_onnx"},
+    )
+
+    with TestClient(app) as client:
+        # 1. GET /sheet lazily auto-estimates LRC offset (when vocal_pitch_npy exists)
+        #    and snaps chords.json beat_offset_sec (1.904 -> ~0.302).
+        sheet_auto = client.get(f"/api/v1/songs/{sid}/sheet")
+        assert sheet_auto.status_code == 200
+        auto_body = sheet_auto.json()
+        lrc_asset = get_asset(settings.db_path, sid, "lyrics_lrc")
+        assert lrc_asset is not None
+        assert lrc_asset["meta"]["lyric_offset_auto"] is True
+        auto_offset = float(lrc_asset["meta"]["lyric_offset_sec"])
+        assert -1.55 <= auto_offset <= -1.20
+        assert auto_body["lyric_offset_sec"] == pytest.approx(auto_offset, abs=1e-4)
+        assert auto_body["beat_offset_sec"] == pytest.approx(0.302, abs=0.01)
+        lyric_lines = [line for line in auto_body["lines"] if line["kind"] == "lyric"]
+        assert lyric_lines[0]["start_sec"] == pytest.approx(9.421 + auto_offset, abs=0.01)
+
+        # 2. Reset lyric_offset meta and verify POST /requantize auto-estimates and persists it.
+        upsert_asset(
+            settings.db_path,
+            song_id=sid,
+            asset_type="lyrics_lrc",
+            rel_path=f"songs/{sid}/lyrics.lrc",
+            meta={"source": "lx_lyric"},
+        )
+        req_resp = client.post(
+            f"/api/v1/songs/{sid}/requantize",
+            json={"detail_level": "clean"},
+        )
+        assert req_resp.status_code == 200, req_resp.text
+        lrc_req = get_asset(settings.db_path, sid, "lyrics_lrc")
+        assert lrc_req is not None
+        assert lrc_req["meta"]["lyric_offset_auto"] is True
+        assert -1.55 <= float(lrc_req["meta"]["lyric_offset_sec"]) <= -1.20
+
+        # 2. PATCH /lyrics-offset persists manual user adjustment and locks out auto overwrite.
+        assert (
+            client.patch(
+                "/api/v1/songs/missing/lyrics-offset",
+                json={"lyric_offset_sec": -1.6},
+            ).status_code
+            == 404
+        )
+        patch_resp = client.patch(
+            f"/api/v1/songs/{sid}/lyrics-offset",
+            json={"lyric_offset_sec": -1.6},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        patch_meta = patch_resp.json()["meta"]
+        assert patch_meta["lyric_offset_sec"] == -1.6
+        assert patch_meta["lyric_offset_manual"] is True
+
+        sheet_manual = client.get(f"/api/v1/songs/{sid}/sheet")
+        assert sheet_manual.status_code == 200
+        assert sheet_manual.json()["lyric_offset_sec"] == -1.6
+        manual_lyrics = [
+            line for line in sheet_manual.json()["lines"] if line["kind"] == "lyric"
+        ]
+        assert manual_lyrics[0]["start_sec"] == pytest.approx(9.421 - 1.6, abs=0.01)
+
+        # Requantizing again must preserve the manual offset (-1.6).
+        req_again = client.post(
+            f"/api/v1/songs/{sid}/requantize",
+            json={"detail_level": "detailed"},
+        )
+        assert req_again.status_code == 200
+        lrc_after = get_asset(settings.db_path, sid, "lyrics_lrc")
+        assert lrc_after is not None
+        assert lrc_after["meta"]["lyric_offset_sec"] == -1.6
+        assert lrc_after["meta"]["lyric_offset_manual"] is True
+
+        # Query param override on GET /sheet overrides transiently without overwriting persisted meta.
+        sheet_override = client.get(
+            f"/api/v1/songs/{sid}/sheet",
+            params={"lyric_offset_sec": 0.5},
+        )
+        assert sheet_override.status_code == 200
+        assert sheet_override.json()["lyric_offset_sec"] == 0.5
+        assert get_asset(settings.db_path, sid, "lyrics_lrc")["meta"]["lyric_offset_sec"] == -1.6  # type: ignore[index]
+
+        # Song without lyrics returns 409 on PATCH /lyrics-offset.
+        no_lrc_song, _ = create_audio_song(
+            settings.db_path,
+            title="No Lyrics",
+            artist=None,
+            source_ref="/tmp/nolrc.wav",
+        )
+        assert (
+            client.patch(
+                f"/api/v1/songs/{no_lrc_song['id']}/lyrics-offset",
+                json={"lyric_offset_sec": 0.2},
+            ).status_code
+            == 409
+        )

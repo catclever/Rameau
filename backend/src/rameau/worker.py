@@ -24,7 +24,11 @@ from rameau.engines import EngineNotInstalledError
 from rameau.engines.chordino import ChordinoExtractor
 from rameau.engines.crepe_pitch import CrepePitchTracker, save_pitch_contour
 from rameau.engines.key_align import KeyAligner
-from rameau.engines.quantizer import estimate_tempo_and_beat_offset, segment_pitch_contour
+from rameau.engines.quantizer import (
+    align_bar_phase_to_chords,
+    estimate_tempo_and_beat_offset,
+    segment_pitch_contour,
+)
 from rameau.engines.vocal_sep import MdxVocalSeparator
 from rameau.services.audio_io import (
     AudioProcessingError,
@@ -32,6 +36,7 @@ from rameau.services.audio_io import (
     probe_audio,
     resolve_audio_source,
 )
+from rameau.services.chord_sheet import estimate_lrc_vocal_offset
 from rameau.services.jobs import (
     claim_next_job,
     complete_job,
@@ -295,6 +300,34 @@ def _run_vocals_and_melody_pipeline(
         },
     )
 
+    lrc_asset = get_asset(cfg.db_path, song_id, "lyrics_lrc")
+    if lrc_asset is not None:
+        lrc_meta = dict(lrc_asset.get("meta") or {})
+        if not lrc_meta.get("lyric_offset_manual"):
+            lrc_path = Path(lrc_asset["rel_path"])
+            if not lrc_path.is_absolute():
+                lrc_path = cfg.data_dir / lrc_path
+            if lrc_path.is_file():
+                try:
+                    lrc_text = lrc_path.read_text(encoding="utf-8")
+                except OSError:
+                    lrc_text = ""
+                if lrc_text.strip():
+                    estimated_offset = estimate_lrc_vocal_offset(
+                        lrc_text,
+                        vocals_audio_path=sep_res.vocals_path,
+                        vocal_pitch_npy=pitch_npy_path,
+                    )
+                    lrc_meta["lyric_offset_sec"] = estimated_offset
+                    lrc_meta["lyric_offset_auto"] = True
+                    upsert_asset(
+                        cfg.db_path,
+                        song_id=song_id,
+                        asset_type="lyrics_lrc",
+                        rel_path=lrc_asset["rel_path"],
+                        meta=lrc_meta,
+                    )
+
     context.report_progress("persist_assets", 100)
     return {
         "song_id": song_id,
@@ -427,8 +460,14 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
         ],
     }
     if beat_info is not None:
-        chords_payload["tempo_bpm"] = beat_info[0]
-        chords_payload["beat_offset_sec"] = beat_info[1]
+        tempo_bpm, raw_beat_offset_sec = beat_info
+        chords_payload["tempo_bpm"] = tempo_bpm
+        chords_payload["beat_offset_sec"] = align_bar_phase_to_chords(
+            tempo_bpm,
+            raw_beat_offset_sec,
+            extraction.segments,
+            beats_per_bar=4,
+        )
         chords_payload["time_signature"] = "4/4"
 
     chords_path = song_dir / "chords.json"
