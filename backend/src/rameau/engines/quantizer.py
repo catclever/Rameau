@@ -580,8 +580,8 @@ def _coalesce_vibrato_segments(
     ends = [float(times[s[-1]]) + hop_sec for s in segments]
     durs = [e - st for st, e in zip(starts, ends, strict=True)]
 
-    max_vib_seg_dur = 0.22
-    max_vib_gap = 0.08
+    max_vib_seg_dur = 0.14
+    max_vib_gap = 0.06
     max_vib_span_st = 1.35
 
     out: list[list[int]] = []
