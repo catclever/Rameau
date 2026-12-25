@@ -17,7 +17,11 @@ from fastapi.testclient import TestClient
 from rameau.config import Settings
 from rameau.engines.chordino import ChordSegment
 from rameau.engines.crepe_pitch import CrepePitchTracker
-from rameau.engines.quantizer import NoteEvent, segment_pitch_contour
+from rameau.engines.quantizer import (
+    NoteEvent,
+    estimate_tempo_and_beat_offset,
+    segment_pitch_contour,
+)
 from rameau.main import create_app
 from rameau.services.chord_sheet import (
     align_chords_and_lyrics,
@@ -477,3 +481,85 @@ def test_melody_jianpu_api_synthesized_wav_and_silence(tmp_path: Path) -> None:
             data={"key": "C Major"},
         )
         assert resp_silent.status_code == 422
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_clean_vs_detailed_ornaments_octave_jumps_and_same_pitch_merge() -> None:
+    import numpy as np
+
+    # Build 10ms-hop contour (2.5s):
+    # - 0.00..0.40s: C4 (60) with a 70ms (7-frame) +12st octave spike at 0.16..0.23s -> healed!
+    # - 0.48..0.54s: same-pitch C4 (60) after a 0.08s gap -> merged into ONE C4 in clean mode!
+    # - 0.60..0.90s: D4 (62)
+    # - 0.90..1.00s: D#4 (63, 0.10s < 0.14s) passing blip between D4 (0.30s) and E4 (0.35s)
+    # - 1.00..1.35s: E4 (64)
+    n_frames = 140
+    times = np.arange(n_frames, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(n_frames, dtype=np.float64)
+    midi_vals[0:40] = 60.0
+    midi_vals[16:23] = 72.0  # 70ms +12st octave jump
+    midi_vals[48:58] = 60.0  # 0.10s? Wait: make 0.13s (48..61) so min_note_sec=0.12 keeps it before merge check
+    midi_vals[48:62] = 60.0  # 0.14s C4 after 0.08s gap (0.40 -> 0.48)
+    midi_vals[70:100] = 62.0  # 0.30s D4
+    midi_vals[100:110] = 63.0  # 0.10s D#4 passing blip
+    midi_vals[110:140] = 64.0  # 0.30s E4
+
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    confs = np.where(midi_vals > 0.0, 0.92, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    clean_res = segment_pitch_contour(
+        contour,
+        tempo_bpm=120.0,
+        detail_level="clean",
+    )
+    # Expect: [60 (healed & merged 0.0..0.62), 62, 64] -> D#4 passing blip dropped!
+    assert [n.midi for n in clean_res.notes] == [60, 62, 64]
+
+    detailed_res = segment_pitch_contour(
+        contour,
+        tempo_bpm=120.0,
+        detail_level="detailed",
+    )
+    # Detailed keeps the 0.08s gap C4 and the 0.10s D#4 passing blip, while still healing the 70ms octave jump.
+    assert [n.midi for n in detailed_res.notes] == [60, 60, 62, 63, 64]
+
+
+@pytest.mark.skipif(not _has_audio_stack(), reason="audio extras (librosa/soundfile) not installed")
+def test_rms_vocal_gating_silences_quiet_bleed_and_estimates_beat_offset(tmp_path: Path) -> None:
+    import numpy as np
+
+    sr = 22050
+    # 1.2s quiet instrumental bleed (amp 0.015) + 1.6s loud vocal (amp 0.75)
+    t_bleed = np.arange(int(sr * 1.2), dtype=np.float64) / float(sr)
+    bleed = 0.015 * np.sin(2.0 * np.pi * 261.63 * t_bleed)
+
+    t_vocal = np.arange(int(sr * 1.6), dtype=np.float64) / float(sr)
+    vocal = 0.75 * np.sin(2.0 * np.pi * 329.63 * t_vocal)
+
+    mono = np.concatenate([bleed, vocal])
+    pcm = np.clip(mono * 32767.0, -32768.0, 32767.0).astype("<i2")
+    wav_path = tmp_path / "bleed_then_vocal.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    # Contour reports voiced pitch during BOTH bleed (0.0..1.2s, C4) and vocal (1.2..2.8s, E4).
+    times = np.arange(280, dtype=np.float64) * 0.01
+    freqs = np.where(times < 1.2, 261.63, 329.63)
+    confs = np.full(280, 0.90, dtype=np.float64)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    gated = segment_pitch_contour(contour, audio_path=wav_path, detail_level="clean")
+    assert len(gated.notes) >= 1
+    # Quiet C4 (60) bleed in 0.0..1.2s must be completely silenced; only E4 (64) survives!
+    assert all(n.midi == 64 for n in gated.notes), gated.notes
+    assert gated.notes[0].start_sec >= 1.10
+
+    beat_info = estimate_tempo_and_beat_offset(wav_path)
+    if beat_info is not None:
+        tempo_bpm, beat_offset = beat_info
+        bar_sec = 4.0 * 60.0 / tempo_bpm
+        assert 0.0 <= beat_offset < bar_sec

@@ -20,10 +20,11 @@ from urllib.parse import urlparse
 
 from rameau.config import Settings, get_settings
 from rameau.db import init_db
+from rameau.engines import EngineNotInstalledError
 from rameau.engines.chordino import ChordinoExtractor
 from rameau.engines.crepe_pitch import CrepePitchTracker, save_pitch_contour
 from rameau.engines.key_align import KeyAligner
-from rameau.engines.quantizer import segment_pitch_contour
+from rameau.engines.quantizer import estimate_tempo_and_beat_offset, segment_pitch_contour
 from rameau.engines.vocal_sep import MdxVocalSeparator
 from rameau.services.audio_io import (
     AudioProcessingError,
@@ -245,15 +246,19 @@ def _run_vocals_and_melody_pipeline(
     )
 
     context.report_progress("quantize_melody", 85)
+    detail_level = "clean"
     quantized = segment_pitch_contour(
         contour,
         audio_path=sep_res.vocals_path,
         grid_subdivision=8,
+        detail_level=detail_level,
     )
     time_signature = "4/4"
     melody_payload = {
         "tempo_bpm": quantized.tempo_bpm,
+        "beat_offset_sec": quantized.beat_offset_sec,
         "time_signature": time_signature,
+        "detail_level": detail_level,
         "pitch_engine": pitch_engine,
         "notes": [
             {
@@ -283,7 +288,9 @@ def _run_vocals_and_melody_pipeline(
         meta={
             "note_count": len(quantized.notes),
             "tempo_bpm": quantized.tempo_bpm,
+            "beat_offset_sec": quantized.beat_offset_sec,
             "time_signature": time_signature,
+            "detail_level": detail_level,
             "pitch_engine": pitch_engine,
         },
     )
@@ -395,11 +402,16 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
         audio_path=normalized_wav,
         chords=extraction.segments,
     )
+    beat_info: tuple[float, float] | None = None
+    try:
+        beat_info = estimate_tempo_and_beat_offset(normalized_wav)
+    except (OSError, RuntimeError, ValueError, EngineNotInstalledError):
+        beat_info = None
 
     context.report_progress("persist_assets", 95)
     key_confidence = round(key_est.confidence, 4)
     duration_sec = round(extraction.duration_sec, 4)
-    chords_payload = {
+    chords_payload: dict[str, Any] = {
         "original_key": key_est.key,
         "key_confidence": key_confidence,
         "duration_sec": duration_sec,
@@ -414,6 +426,10 @@ def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
             for seg in extraction.segments
         ],
     }
+    if beat_info is not None:
+        chords_payload["tempo_bpm"] = beat_info[0]
+        chords_payload["beat_offset_sec"] = beat_info[1]
+        chords_payload["time_signature"] = "4/4"
 
     chords_path = song_dir / "chords.json"
     chords_path.write_text(

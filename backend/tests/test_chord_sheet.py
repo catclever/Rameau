@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from rameau.config import Settings
 from rameau.engines.chordino import ChordSegment
+from rameau.engines.quantizer import NoteEvent
 from rameau.main import create_app
 from rameau.services.chord_sheet import (
     align_chords_and_lyrics,
@@ -677,3 +678,125 @@ def test_get_song_audio_and_sheet_auto_links_audio(tmp_path: Path) -> None:
         assert wav_resp.status_code == 200
         assert wav_resp.content == wav_bytes
         assert "audio/wav" in wav_resp.headers["content-type"]
+
+
+def test_barlines_and_trailing_interlude_splitting_with_chords_beat_metadata(
+    tmp_path: Path,
+) -> None:
+    # 1. Direct align_chords_and_lyrics check:
+    #    Line 1: [0.0, 6.0] (2.0s sung + 4.0s trailing instrumental) -> splits at 2.45s!
+    #    Line 2: [6.0, 10.0] (sung up to 9.5s) -> stays intact.
+    chords = [
+        ChordSegment(0.0, 2.0, "C"),
+        ChordSegment(2.0, 4.0, "Am"),
+        ChordSegment(4.0, 6.0, "F"),
+        ChordSegment(6.0, 8.0, "G"),
+        ChordSegment(8.0, 10.0, "C"),
+    ]
+    lrc = "[00:00.00]故事的小黄花\n[00:06.00]从出生那年就飘着\n"
+    melody = [
+        NoteEvent(0.1, 1.0, 60, 60.0, 0.95, beats=2.0),
+        NoteEvent(1.0, 2.0, 64, 64.0, 0.95, beats=2.0),  # last note ends 4.0s before 6.0s!
+        NoteEvent(6.1, 7.5, 67, 67.0, 0.95, beats=3.0),
+        NoteEvent(7.5, 9.5, 60, 60.0, 0.95, beats=4.0),
+    ]
+    sheet = align_chords_and_lyrics(
+        chords,
+        lrc,
+        title="Trailing Split Demo",
+        original_key="C Major",
+        melody_notes=melody,
+        tempo_bpm=120.0,
+        beat_offset_sec=0.0,
+        time_signature="4/4",
+        jianpu_detail_level="clean",
+        duration_sec=10.0,
+    )
+    assert sheet.tempo_bpm == 120.0
+    assert sheet.time_signature == "4/4"
+    assert sheet.beat_offset_sec == 0.0
+    assert sheet.jianpu_detail_level == "clean"
+
+    # Line 0 trimmed to 2.0 + 0.45 = 2.45; trailing Interlude covers [2.45, 6.0]
+    assert len(sheet.lines) == 3
+    assert sheet.lines[0].kind == "lyric"
+    assert sheet.lines[0].end_sec == pytest.approx(2.45, abs=1e-3)
+    assert [ic.chord for ic in sheet.lines[0].chords] == ["C", "Am"]
+
+    assert sheet.lines[1].kind == "instrumental"
+    assert sheet.lines[1].label == "Interlude"
+    assert sheet.lines[1].start_sec == pytest.approx(2.45, abs=1e-3)
+    assert sheet.lines[1].end_sec == pytest.approx(6.0, abs=1e-3)
+    assert [ic.chord for ic in sheet.lines[1].chords] == ["Am", "F"]
+
+    # Barlines at 120 BPM (4/4 -> bar_sec = 2.0s): 0.0 (M1), 2.0 (M2), 4.0 (M3), 6.0 (M4), 8.0 (M5), 10.0 (M6)
+    assert [(b.time_sec, b.bar_number) for b in sheet.lines[0].barlines] == [
+        (0.0, 1),
+        (2.0, 2),
+    ]
+    assert [(b.time_sec, b.bar_number) for b in sheet.lines[1].barlines] == [
+        (4.0, 3),
+        (6.0, 4),
+    ]
+    assert [(b.time_sec, b.bar_number) for b in sheet.lines[2].barlines] == [
+        (6.0, 4),
+        (8.0, 5),
+        (10.0, 6),
+    ]
+
+    # 2. Fast-mode GET /sheet wires tempo_bpm & beat_offset_sec from chords.json even without melody_notes.json
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        song, _job = create_audio_song(
+            settings.db_path,
+            title="Fast Beat Song",
+            artist="Tester",
+            source_ref="/tmp/fast.wav",
+        )
+        sid = song["id"]
+        sdir = settings.songs_dir / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "chords.json").write_text(
+            json.dumps(
+                {
+                    "original_key": "C Major",
+                    "duration_sec": 8.0,
+                    "engine": "chordino",
+                    "tempo_bpm": 120.0,
+                    "beat_offset_sec": 0.5,
+                    "time_signature": "4/4",
+                    "chords": [
+                        {"start_sec": 0.0, "end_sec": 4.0, "chord": "C"},
+                        {"start_sec": 4.0, "end_sec": 8.0, "chord": "G"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        upsert_asset(
+            settings.db_path,
+            song_id=sid,
+            asset_type="chords_json",
+            rel_path=f"songs/{sid}/chords.json",
+        )
+        (sdir / "lyrics.lrc").write_text("[00:00.00]Line one\n[00:04.00]Line two\n", encoding="utf-8")
+        upsert_asset(
+            settings.db_path,
+            song_id=sid,
+            asset_type="lyrics_lrc",
+            rel_path=f"songs/{sid}/lyrics.lrc",
+        )
+        update_song_status(settings.db_path, sid, status="ready", original_key="C Major")
+
+        resp = client.get(f"/api/v1/songs/{sid}/sheet")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["tempo_bpm"] == 120.0
+        assert body["beat_offset_sec"] == 0.5
+        assert body["time_signature"] == "4/4"
+        assert body["has_jianpu"] is False
+        assert body["lines"][0]["barlines"] == [
+            {"time_sec": 0.5, "bar_number": 1},
+            {"time_sec": 2.5, "bar_number": 2},
+        ]

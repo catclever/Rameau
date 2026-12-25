@@ -11,9 +11,11 @@ import bisect
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rameau.engines import EngineInfo, EngineNotInstalledError
+
+DetailLevel = Literal["clean", "detailed"]
 
 ENGINE_INFO = EngineInfo(
     name="quantizer",
@@ -25,12 +27,20 @@ ENGINE_INFO = EngineInfo(
 _DEFAULT_TEMPO_BPM = 100.0
 _MIN_TEMPO_BPM = 65.0
 _MAX_TEMPO_BPM = 175.0
-_MEDIAN_WINDOW_FRAMES = 5
+_MEDIAN_WINDOW_CLEAN = 7
+_MEDIAN_WINDOW_DETAILED = 5
 _BRIDGE_MAX_SEMITONES = 0.6
 _ONSET_MIN_NOTE_SEC = 0.30
 _ONSET_MIN_AFTER_START_SEC = 0.14
 _ONSET_MIN_BEFORE_END_SEC = 0.12
-_ONSET_DELTA = 0.08
+_ONSET_DELTA_CLEAN = 0.14
+_ONSET_DELTA_DETAILED = 0.08
+_RMS_GATE_RATIO_CLEAN = 0.08
+_RMS_GATE_RATIO_DETAILED = 0.04
+_RMS_FRAME_LENGTH = 1024
+_RMS_HOP_LENGTH = 256
+_OCTAVE_SPIKE_MAX_SEC = 0.105
+_SAME_PITCH_MERGE_MAX_GAP_SEC = 0.08
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +73,7 @@ class MelodyQuantizationResult:
     tempo_bpm: float
     grid_subdivision: int
     duration_sec: float
+    beat_offset_sec: float = 0.0
 
 
 def _import_numpy() -> Any:
@@ -76,7 +87,7 @@ def _import_numpy() -> Any:
     return np
 
 
-def _median_filter_1d(values: Any, *, window: int = _MEDIAN_WINDOW_FRAMES) -> Any:
+def _median_filter_1d(values: Any, *, window: int = _MEDIAN_WINDOW_DETAILED) -> Any:
     """Apply a pure-NumPy edge-padded 1D sliding median filter to suppress octave spikes."""
     np = _import_numpy()
     n = int(values.shape[0])
@@ -110,31 +121,118 @@ def _fold_tempo_bpm(raw_bpm: float) -> float:
     return round(bpm, 2)
 
 
-def _extract_audio_rhythm_cues(
-    audio_path: Path | None,
+def _compute_beat_offset(
+    beat_times: list[float],
+    tempo_bpm: float,
     *,
-    need_tempo: bool,
-) -> tuple[list[float], float | None]:
-    """Lazily extract onset times and optional tempo estimate from audio via librosa."""
-    if audio_path is None:
-        return [], None
+    beats_per_bar: int = 4,
+) -> float:
+    """Return first beat timestamp normalized into `[0, bar_sec)`."""
+    bar_sec = float(beats_per_bar) * 60.0 / float(tempo_bpm)
+    if not beat_times or not math.isfinite(bar_sec) or bar_sec <= 0.0:
+        return 0.0
+    first_beat = float(beat_times[0])
+    if not math.isfinite(first_beat) or first_beat < 0.0:
+        return 0.0
+    offset = first_beat % bar_sec
+    if abs(offset - bar_sec) < 1e-6:
+        offset = 0.0
+    return round(offset, 4)
+
+
+def estimate_tempo_and_beat_offset(
+    audio_path: Path,
+    *,
+    beats_per_bar: int = 4,
+) -> tuple[float, float] | None:
+    """Lazily estimate `(tempo_bpm, beat_offset_sec)` from an audio file via librosa."""
     path = Path(audio_path)
     if not path.is_file():
-        return [], None
+        return None
 
     try:
         import librosa
     except ImportError:
-        return [], None
+        return None
 
     np = _import_numpy()
     try:
         y, sr = librosa.load(str(path), sr=22050, mono=True)
     except (OSError, RuntimeError, ValueError):
-        return [], None
+        return None
 
     if y.size == 0:
-        return [], None
+        return None
+
+    try:
+        tempo_est, raw_beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
+        tempo_arr = np.asarray(tempo_est, dtype=np.float64).reshape(-1)
+        if tempo_arr.size == 0 or not math.isfinite(float(tempo_arr[0])) or tempo_arr[0] <= 0.0:
+            return None
+        tempo_bpm = _fold_tempo_bpm(float(tempo_arr[0]))
+        beat_times = [
+            float(t)
+            for t in np.asarray(raw_beats, dtype=np.float64).reshape(-1)
+            if math.isfinite(float(t)) and float(t) >= 0.0
+        ]
+        beat_offset_sec = _compute_beat_offset(
+            beat_times,
+            tempo_bpm,
+            beats_per_bar=beats_per_bar,
+        )
+        return tempo_bpm, beat_offset_sec
+    except (RuntimeError, ValueError):
+        return None
+
+
+def _extract_audio_rhythm_cues(
+    audio_path: Path | None,
+    *,
+    need_tempo: bool,
+    onset_delta: float = _ONSET_DELTA_CLEAN,
+) -> tuple[list[float], float | None, list[float], Any | None, Any | None]:
+    """Lazily extract onsets, tempo, beat times, and framewise RMS from audio via librosa."""
+    if audio_path is None:
+        return [], None, [], None, None
+    path = Path(audio_path)
+    if not path.is_file():
+        return [], None, [], None, None
+
+    try:
+        import librosa
+    except ImportError:
+        return [], None, [], None, None
+
+    np = _import_numpy()
+    try:
+        y, sr = librosa.load(str(path), sr=22050, mono=True)
+    except (OSError, RuntimeError, ValueError):
+        return [], None, [], None, None
+
+    if y.size == 0:
+        return [], None, [], None, None
+
+    rms_vals: Any | None = None
+    rms_times: Any | None = None
+    try:
+        rms_matrix = librosa.feature.rms(
+            y=y,
+            frame_length=_RMS_FRAME_LENGTH,
+            hop_length=_RMS_HOP_LENGTH,
+        )
+        if rms_matrix.size > 0:
+            rms_vals = np.asarray(rms_matrix[0], dtype=np.float64)
+            rms_times = np.asarray(
+                librosa.frames_to_time(
+                    np.arange(rms_vals.size),
+                    sr=sr,
+                    hop_length=_RMS_HOP_LENGTH,
+                ),
+                dtype=np.float64,
+            )
+    except (RuntimeError, ValueError):
+        rms_vals = None
+        rms_times = None
 
     onset_times: list[float] = []
     try:
@@ -143,7 +241,7 @@ def _extract_audio_rhythm_cues(
             sr=sr,
             units="time",
             backtrack=False,
-            delta=_ONSET_DELTA,
+            delta=onset_delta,
         )
         onset_times = sorted(
             float(t)
@@ -154,16 +252,23 @@ def _extract_audio_rhythm_cues(
         onset_times = []
 
     estimated_tempo: float | None = None
-    if need_tempo:
-        try:
-            tempo_est, _beats = librosa.beat.beat_track(y=y, sr=sr)
+    beat_times: list[float] = []
+    try:
+        tempo_est, raw_beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
+        beat_times = [
+            float(t)
+            for t in np.asarray(raw_beats, dtype=np.float64).reshape(-1)
+            if math.isfinite(float(t)) and float(t) >= 0.0
+        ]
+        if need_tempo:
             tempo_arr = np.asarray(tempo_est, dtype=np.float64).reshape(-1)
             if tempo_arr.size > 0 and math.isfinite(float(tempo_arr[0])) and tempo_arr[0] > 0.0:
                 estimated_tempo = _fold_tempo_bpm(float(tempo_arr[0]))
-        except (RuntimeError, ValueError):
-            estimated_tempo = None
+    except (RuntimeError, ValueError):
+        estimated_tempo = None
+        beat_times = []
 
-    return onset_times, estimated_tempo
+    return onset_times, estimated_tempo, beat_times, rms_vals, rms_times
 
 
 def _split_segment_at_onsets(
@@ -308,19 +413,206 @@ def _quantize_note_grid(
     ]
 
 
+def _suppress_octave_jump_segments(
+    segments: list[list[int]],
+    times: Any,
+    midi_track: Any,
+    hop_sec: float,
+    *,
+    pitch_change_semitones: float,
+) -> list[list[int]]:
+    """Heal or suppress brief <=100ms +-11..13st octave spikes when neighbors agree within 2st."""
+    if len(segments) < 3:
+        return segments
+    np = _import_numpy()
+    segs = [list(s) for s in segments]
+    changed = True
+    while changed and len(segs) >= 3:
+        changed = False
+        out: list[list[int]] = []
+        i = 0
+        while i < len(segs):
+            if 0 < i < len(segs) - 1 and out:
+                prev_seg = out[-1]
+                cur_seg = segs[i]
+                next_seg = segs[i + 1]
+                dur_cur = (float(times[cur_seg[-1]]) + hop_sec) - float(times[cur_seg[0]])
+                if dur_cur <= _OCTAVE_SPIKE_MAX_SEC:
+                    m_prev = float(np.median(midi_track[prev_seg]))
+                    m_cur = float(np.median(midi_track[cur_seg]))
+                    m_next = float(np.median(midi_track[next_seg]))
+                    d_prev = abs(m_cur - m_prev)
+                    d_next = abs(m_cur - m_next)
+                    if (
+                        abs(m_prev - m_next) <= 2.0
+                        and 10.5 <= d_prev <= 13.5
+                        and 10.5 <= d_next <= 13.5
+                    ):
+                        gap_left = max(
+                            0.0, float(times[cur_seg[0]]) - (float(times[prev_seg[-1]]) + hop_sec)
+                        )
+                        gap_right = max(
+                            0.0, float(times[next_seg[0]]) - (float(times[cur_seg[-1]]) + hop_sec)
+                        )
+                        if (
+                            abs(m_prev - m_next) < pitch_change_semitones
+                            and gap_left <= 0.10
+                            and gap_right <= 0.10
+                        ):
+                            target_mid = 0.5 * (m_prev + m_next)
+                            octave_shift = round((target_mid - m_cur) / 12.0) * 12.0
+                            midi_track[cur_seg] = midi_track[cur_seg] + octave_shift
+                            out[-1] = prev_seg + cur_seg + next_seg
+                            i += 2
+                            changed = True
+                            continue
+                        # Neighboring notes differ slightly (1..2st): drop isolated octave spike.
+                        i += 1
+                        changed = True
+                        continue
+            out.append(segs[i])
+            i += 1
+        segs = out
+    return segs
+
+
+def _has_onset_near(onset_times: list[float], window_start: float, window_end: float) -> bool:
+    """Return True if any audio onset lies in `[window_start, window_end]`."""
+    if not onset_times:
+        return False
+    pos = bisect.bisect_left(onset_times, window_start)
+    return pos < len(onset_times) and onset_times[pos] <= window_end
+
+
+def _absorb_clean_ornaments(
+    raw_notes: list[tuple[float, float, int, float, float]],
+) -> list[tuple[float, float, int, float, float]]:
+    """Drop <0.14s chromatic passing blips between longer notes or <0.12s adjacent grace blips."""
+    if len(raw_notes) < 2:
+        return raw_notes
+
+    notes = list(raw_notes)
+    for _pass in range(2):
+        kept: list[tuple[float, float, int, float, float]] = []
+        changed = False
+        n = len(notes)
+        i = 0
+        while i < n:
+            cur = notes[i]
+            cur_dur = cur[1] - cur[0]
+            prev_n = kept[-1] if kept else None
+            next_n = notes[i + 1] if i + 1 < n else None
+
+            # 1. Passing-ornament drop: <0.14s blip smoothly bridging two >=0.18s notes.
+            if prev_n is not None and next_n is not None and cur_dur < 0.14:
+                prev_dur = prev_n[1] - prev_n[0]
+                next_dur = next_n[1] - next_n[0]
+                gap_left = cur[0] - prev_n[1]
+                gap_right = next_n[0] - cur[1]
+                if (
+                    prev_dur >= 0.18
+                    and next_dur >= 0.18
+                    and gap_left <= 0.12
+                    and gap_right <= 0.12
+                ):
+                    m_p, m_c, m_n = prev_n[2], cur[2], next_n[2]
+                    is_monotonic_step = (
+                        (m_p < m_c < m_n or m_p > m_c > m_n)
+                        and abs(m_n - m_p) <= 4
+                        and abs(m_c - m_p) <= 2
+                        and abs(m_n - m_c) <= 2
+                    )
+                    is_chromatic_neighbor = m_p == m_n and abs(m_c - m_p) == 1
+                    if is_monotonic_step or is_chromatic_neighbor:
+                        changed = True
+                        i += 1
+                        continue
+
+            # 2. Grace-blip absorption: <0.12s blip adjacent to a steady >=0.25s note within <=2st.
+            if cur_dur < 0.12:
+                absorbed = False
+                if (
+                    prev_n is not None
+                    and (prev_n[1] - prev_n[0]) >= 0.25
+                    and (cur[0] - prev_n[1]) <= 0.06
+                    and abs(cur[2] - prev_n[2]) <= 2
+                ):
+                    if cur[2] == prev_n[2]:
+                        kept[-1] = (prev_n[0], cur[1], prev_n[2], prev_n[3], prev_n[4])
+                    absorbed = True
+                elif (
+                    next_n is not None
+                    and (next_n[1] - next_n[0]) >= 0.25
+                    and (next_n[0] - cur[1]) <= 0.06
+                    and abs(cur[2] - next_n[2]) <= 2
+                ):
+                    absorbed = True
+                if absorbed:
+                    changed = True
+                    i += 1
+                    continue
+
+            kept.append(cur)
+            i += 1
+        notes = kept
+        if not changed:
+            break
+    return notes
+
+
+def _merge_same_pitch_micro_gaps(
+    raw_notes: list[tuple[float, float, int, float, float]],
+    onset_times: list[float],
+) -> list[tuple[float, float, int, float, float]]:
+    """Merge adjacent identical-MIDI notes separated by <=0.08s gap without a strong onset."""
+    if len(raw_notes) < 2:
+        return raw_notes
+
+    merged: list[tuple[float, float, int, float, float]] = [raw_notes[0]]
+    for cur in raw_notes[1:]:
+        prev = merged[-1]
+        gap_sec = cur[0] - prev[1]
+        if (
+            cur[2] == prev[2]
+            and gap_sec <= _SAME_PITCH_MERGE_MAX_GAP_SEC + 1e-4
+            and not _has_onset_near(onset_times, prev[1] - 0.04, cur[0] + 0.06)
+        ):
+            d1 = max(0.01, prev[1] - prev[0])
+            d2 = max(0.01, cur[1] - cur[0])
+            total_d = d1 + d2
+            avg_raw = (prev[3] * d1 + cur[3] * d2) / total_d
+            avg_conf = (prev[4] * d1 + cur[4] * d2) / total_d
+            merged[-1] = (prev[0], max(prev[1], cur[1]), prev[2], avg_raw, avg_conf)
+        else:
+            merged.append(cur)
+    return merged
+
+
 def segment_pitch_contour(
     contour: Any,
     *,
     audio_path: Path | None = None,
-    min_note_sec: float = 0.08,
+    min_note_sec: float | None = None,
     pitch_change_semitones: float = 0.75,
     max_gap_sec: float = 0.06,
     tempo_bpm: float | None = None,
     grid_subdivision: int = 8,
+    detail_level: DetailLevel = "clean",
 ) -> MelodyQuantizationResult:
     """Segment an `(N, 3)` `[time_sec, f0_hz, confidence]` contour into quantized NoteEvents."""
-    if not math.isfinite(min_note_sec) or min_note_sec <= 0.0:
-        raise ValueError(f"min_note_sec must be finite and > 0, got {min_note_sec!r}")
+    if detail_level not in {"clean", "detailed"}:
+        raise ValueError(
+            f"detail_level must be 'clean' or 'detailed', got {detail_level!r}"
+        )
+    effective_min_note_sec = (
+        float(min_note_sec)
+        if min_note_sec is not None
+        else (0.12 if detail_level == "clean" else 0.08)
+    )
+    if not math.isfinite(effective_min_note_sec) or effective_min_note_sec <= 0.0:
+        raise ValueError(
+            f"min_note_sec must be finite and > 0, got {effective_min_note_sec!r}"
+        )
     if not math.isfinite(pitch_change_semitones) or pitch_change_semitones <= 0.0:
         raise ValueError(
             f"pitch_change_semitones must be finite and > 0, got {pitch_change_semitones!r}"
@@ -337,13 +629,27 @@ def segment_pitch_contour(
     if arr.ndim != 2 or arr.shape[1] != 3:
         raise ValueError(f"Expected pitch contour with 2D shape (N, 3), got shape {arr.shape}")
 
+    onset_delta = _ONSET_DELTA_CLEAN if detail_level == "clean" else _ONSET_DELTA_DETAILED
+    onset_times, est_tempo, beat_times, rms_vals, rms_times = _extract_audio_rhythm_cues(
+        audio_path,
+        need_tempo=(tempo_bpm is None),
+        onset_delta=onset_delta,
+    )
+    resolved_tempo = (
+        round(float(tempo_bpm), 2)
+        if tempo_bpm is not None
+        else (est_tempo if est_tempo is not None else _DEFAULT_TEMPO_BPM)
+    )
+    beat_offset_sec = _compute_beat_offset(beat_times, resolved_tempo)
+
     n_frames = int(arr.shape[0])
     if n_frames == 0:
         return MelodyQuantizationResult(
             notes=[],
-            tempo_bpm=round(float(tempo_bpm), 2) if tempo_bpm is not None else _DEFAULT_TEMPO_BPM,
+            tempo_bpm=resolved_tempo,
             grid_subdivision=grid_subdivision,
             duration_sec=0.0,
+            beat_offset_sec=beat_offset_sec,
         )
 
     times = arr[:, 0]
@@ -369,21 +675,46 @@ def segment_pitch_contour(
     )
 
     voiced_mask = np.isfinite(times) & np.isfinite(freqs) & (freqs > 0.0)
+
+    # Relative vocal RMS energy gate when audio_path is readable (silences intro/interlude bleed).
+    if rms_vals is not None and rms_times is not None and rms_vals.size > 0:
+        finite_time_mask = np.isfinite(times)
+        local_rms = np.zeros(n_frames, dtype=np.float64)
+        if bool(np.any(finite_time_mask)):
+            local_rms[finite_time_mask] = np.interp(
+                times[finite_time_mask],
+                rms_times,
+                rms_vals,
+            )
+        active_rms = local_rms[voiced_mask & np.isfinite(local_rms) & (local_rms > 1e-6)]
+        if active_rms.size == 0:
+            active_rms = rms_vals[np.isfinite(rms_vals) & (rms_vals > 1e-6)]
+        if active_rms.size > 0:
+            p90_rms = float(np.percentile(active_rms, 90.0))
+            rms_ratio = (
+                _RMS_GATE_RATIO_CLEAN if detail_level == "clean" else _RMS_GATE_RATIO_DETAILED
+            )
+            voiced_mask = voiced_mask & (local_rms >= (rms_ratio * p90_rms))
+        else:
+            voiced_mask[:] = False
+
     voiced_indices = np.flatnonzero(voiced_mask)
     if voiced_indices.size == 0:
         return MelodyQuantizationResult(
             notes=[],
-            tempo_bpm=round(float(tempo_bpm), 2) if tempo_bpm is not None else _DEFAULT_TEMPO_BPM,
+            tempo_bpm=resolved_tempo,
             grid_subdivision=grid_subdivision,
             duration_sec=round(duration_sec, 4),
+            beat_offset_sec=beat_offset_sec,
         )
 
-    # 1. 5-frame median smoothing on each contiguous voiced run.
+    # 1. Median smoothing on each contiguous voiced run (7 frames clean / 5 frames detailed).
+    median_window = _MEDIAN_WINDOW_CLEAN if detail_level == "clean" else _MEDIAN_WINDOW_DETAILED
     midi_track = np.full(n_frames, np.nan, dtype=np.float64)
     breaks = np.flatnonzero(np.diff(voiced_indices) > 1) + 1
     for run in np.split(voiced_indices, breaks):
         raw_run_midi = 69.0 + 12.0 * np.log2(freqs[run] / 440.0)
-        midi_track[run] = _median_filter_1d(raw_run_midi, window=_MEDIAN_WINDOW_FRAMES)
+        midi_track[run] = _median_filter_1d(raw_run_midi, window=median_window)
 
     # 2. Segment voiced frames into candidate notes with gap bridging and stability gating.
     stability_frames = 3 if hop_sec <= 0.015 else 2
@@ -441,27 +772,25 @@ def segment_pitch_contour(
 
     candidate_segments.append(cur_indices)
 
-    # 3. Optional librosa onset splitting (for repeated notes) and tempo estimation.
-    onset_times, est_tempo = _extract_audio_rhythm_cues(
-        audio_path,
-        need_tempo=(tempo_bpm is None),
-    )
-    resolved_tempo = (
-        round(float(tempo_bpm), 2)
-        if tempo_bpm is not None
-        else (est_tempo if est_tempo is not None else _DEFAULT_TEMPO_BPM)
+    # 3. Suppress brief <=100ms octave-jump spikes and split sustained notes at audio onsets.
+    candidate_segments = _suppress_octave_jump_segments(
+        candidate_segments,
+        times,
+        midi_track,
+        hop_sec,
+        pitch_change_semitones=pitch_change_semitones,
     )
 
     refined_segments: list[list[int]] = []
     for seg in candidate_segments:
         refined_segments.extend(_split_segment_at_onsets(seg, times, hop_sec, onset_times))
 
-    # 4. Filter micro-glitches (< min_note_sec) and compute per-note median pitch & confidence.
+    # 4. Filter micro-glitches (< effective_min_note_sec) and compute per-note median pitch.
     raw_notes: list[tuple[float, float, int, float, float]] = []
     for seg in refined_segments:
         start_sec = float(times[seg[0]])
         end_sec = float(times[seg[-1]]) + hop_sec
-        if (end_sec - start_sec) < min_note_sec:
+        if (end_sec - start_sec) < effective_min_note_sec:
             continue
 
         seg_midi = midi_track[seg]
@@ -476,6 +805,10 @@ def segment_pitch_contour(
         conf_val = float(np.median(seg_conf))
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 
+    if detail_level == "clean":
+        raw_notes = _absorb_clean_ornaments(raw_notes)
+        raw_notes = _merge_same_pitch_micro_gaps(raw_notes, onset_times)
+
     quantized_notes = _quantize_note_grid(
         raw_notes,
         tempo_bpm=resolved_tempo,
@@ -486,6 +819,7 @@ def segment_pitch_contour(
         tempo_bpm=resolved_tempo,
         grid_subdivision=grid_subdivision,
         duration_sec=round(duration_sec, 4),
+        beat_offset_sec=beat_offset_sec,
     )
 
 

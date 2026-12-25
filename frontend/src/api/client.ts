@@ -6,10 +6,12 @@ import type {
   ChordVoicingResponse,
   HealthResponse,
   IntonationReportResponse,
+  JianpuDetailLevel,
   JobCreateResponse,
   JobResponse,
   JobStatus,
   PitchBackend,
+  RequantizeResponse,
   SearchSource,
   SheetFormat,
   SongChordsResponse,
@@ -214,6 +216,20 @@ export async function triggerExtractVocals(songId: string): Promise<JobResponse>
   return requestJson<JobResponse>(
     `/songs/${encodeURIComponent(songId)}/extract-vocals`,
     { method: "POST" },
+  );
+}
+
+export async function requantizeSong(
+  songId: string,
+  detailLevel: JianpuDetailLevel,
+): Promise<RequantizeResponse> {
+  return requestJson<RequantizeResponse>(
+    `/songs/${encodeURIComponent(songId)}/requantize`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ detail_level: detailLevel }),
+    },
   );
 }
 

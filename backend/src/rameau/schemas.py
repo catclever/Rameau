@@ -14,6 +14,7 @@ StemName = Literal["mix", "vocals", "instrumental"]
 SheetFormat = Literal["json", "chordpro", "text", "html"]
 VoicingInstrument = Literal["guitar", "ukulele", "piano", "all"]
 PitchBackend = Literal["auto", "crepe_onnx", "pyin"]
+JianpuDetailLevel = Literal["clean", "detailed"]
 VocalAlignmentMode = Literal["dtw", "chroma_fallback"]
 IntonationMode = Literal["reference_dtw", "key_scale"]
 NoteIntonationStatus = Literal[
@@ -66,6 +67,23 @@ class LyricsUpdateRequest(BaseModel):
     """Request payload for PUT /api/v1/songs/{song_id}/lyrics."""
 
     lrc_text: str
+
+
+class RequantizeRequest(BaseModel):
+    """Optional request payload for POST /api/v1/songs/{song_id}/requantize."""
+
+    detail_level: JianpuDetailLevel = "clean"
+
+
+class RequantizeResponse(BaseModel):
+    """Response payload for POST /api/v1/songs/{song_id}/requantize."""
+
+    song_id: str
+    detail_level: JianpuDetailLevel
+    note_count: int
+    tempo_bpm: float
+    beat_offset_sec: float
+    time_signature: str
 
 
 class SongDeleteResponse(BaseModel):
@@ -333,6 +351,13 @@ class JianpuNoteResponse(BaseModel):
     text_token: str
 
 
+class BarlineResponse(BaseModel):
+    """Standard musical barline timestamp and 1-based measure number within a sheet line."""
+
+    time_sec: float
+    bar_number: int
+
+
 class SheetLineResponse(BaseModel):
     """Single row of an aligned chord sheet."""
 
@@ -344,6 +369,7 @@ class SheetLineResponse(BaseModel):
     chords: list[InlineChordResponse] = Field(default_factory=list)
     jianpu_text: str | None = None
     jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    barlines: list[BarlineResponse] = Field(default_factory=list)
 
 
 class AlignedChordSheetResponse(BaseModel):
@@ -363,6 +389,10 @@ class AlignedChordSheetResponse(BaseModel):
     has_lyrics: bool = False
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
+    tempo_bpm: float | None = None
+    time_signature: str | None = None
+    beat_offset_sec: float | None = None
+    jianpu_detail_level: JianpuDetailLevel | None = None
 
 
 class JianpuExtractResponse(BaseModel):

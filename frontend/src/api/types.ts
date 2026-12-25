@@ -6,6 +6,7 @@ export type StemName = "mix" | "vocals" | "instrumental";
 export type SheetFormat = "json" | "chordpro" | "text" | "html";
 export type VoicingInstrument = "guitar" | "ukulele" | "piano" | "all";
 export type PitchBackend = "auto" | "crepe_onnx" | "pyin";
+export type JianpuDetailLevel = "clean" | "detailed";
 export type VocalAlignmentMode = "dtw" | "chroma_fallback";
 export type IntonationMode = "reference_dtw" | "key_scale";
 export type NoteIntonationStatus =
@@ -244,6 +245,20 @@ export interface JianpuNoteResponse {
   text_token: string;
 }
 
+export interface BarlineResponse {
+  time_sec: number;
+  bar_number: number;
+}
+
+export interface RequantizeResponse {
+  song_id: string;
+  detail_level: JianpuDetailLevel;
+  note_count: number;
+  tempo_bpm: number;
+  beat_offset_sec: number;
+  time_signature: string;
+}
+
 export interface SheetLineResponse {
   kind: "lyric" | "instrumental";
   label: string | null;
@@ -253,6 +268,7 @@ export interface SheetLineResponse {
   chords: InlineChordResponse[];
   jianpu_text: string | null;
   jianpu_notes?: JianpuNoteResponse[];
+  barlines?: BarlineResponse[];
 }
 
 export interface AlignedChordSheetResponse {
@@ -270,6 +286,10 @@ export interface AlignedChordSheetResponse {
   has_lyrics: boolean;
   jianpu_key_header: string | null;
   has_jianpu: boolean;
+  tempo_bpm?: number | null;
+  time_signature?: string | null;
+  beat_offset_sec?: number | null;
+  jianpu_detail_level?: JianpuDetailLevel | null;
 }
 
 export interface FretboardVoicingResponse {

@@ -32,7 +32,7 @@ from rameau import __version__
 from rameau.config import Settings, get_settings
 from rameau.db import connect, init_db
 from rameau.engines import EngineNotInstalledError
-from rameau.engines.crepe_pitch import CrepePitchTracker
+from rameau.engines.crepe_pitch import CrepePitchTracker, load_pitch_contour
 from rameau.engines.key_align import KeyAligner, VocalAlignmentResult
 from rameau.engines.quantizer import NoteEvent, segment_pitch_contour
 from rameau.engines.vocal_sep import MdxVocalSeparator
@@ -41,6 +41,7 @@ from rameau.schemas import (
     AlignSheetRequest,
     AssetResponse,
     AudioJobCreateRequest,
+    BarlineResponse,
     CandidateKeyResponse,
     CapoRecommendationResponse,
     ChordProCreateRequest,
@@ -51,6 +52,7 @@ from rameau.schemas import (
     InlineChordResponse,
     IntonationHighlightResponse,
     IntonationReportResponse,
+    JianpuDetailLevel,
     JianpuExtractResponse,
     JianpuNoteResponse,
     JobCreateResponse,
@@ -65,6 +67,8 @@ from rameau.schemas import (
     MusicLyricResponse,
     NoteIntonationResponse,
     PitchBackend,
+    RequantizeRequest,
+    RequantizeResponse,
     ResolvedTrackUrlResponse,
     SearchSource,
     SheetFormat,
@@ -448,12 +452,27 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                     )
                     for note in line.jianpu_notes
                 ],
+                barlines=[
+                    BarlineResponse(
+                        time_sec=bar.time_sec,
+                        bar_number=bar.bar_number,
+                    )
+                    for bar in line.barlines
+                ],
             )
             for line in sheet.lines
         ],
         has_lyrics=sheet.has_lyrics,
         jianpu_key_header=sheet.jianpu_key_header,
         has_jianpu=sheet.has_jianpu,
+        tempo_bpm=sheet.tempo_bpm,
+        time_signature=sheet.time_signature,
+        beat_offset_sec=sheet.beat_offset_sec,
+        jianpu_detail_level=(
+            sheet.jianpu_detail_level
+            if sheet.jianpu_detail_level in {"clean", "detailed"}
+            else None
+        ),
     )
 
 
@@ -983,6 +1002,141 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return JobResponse(**job)
 
+    @api.post(
+        "/songs/{song_id}/requantize",
+        response_model=RequantizeResponse,
+        tags=["songs"],
+    )
+    def requantize_song_melody(
+        song_id: str,
+        detail_level: JianpuDetailLevel | None = Query(default=None),
+        payload: RequantizeRequest | None = None,
+    ) -> RequantizeResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        pitch_asset = get_asset(cfg.db_path, song_id, "vocal_pitch_npy")
+        if pitch_asset is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Vocal pitch contour is not available for song '{song_id}'.",
+            )
+        pitch_path = Path(pitch_asset["rel_path"])
+        if not pitch_path.is_absolute():
+            pitch_path = cfg.data_dir / pitch_path
+        if not pitch_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Vocal pitch contour file is missing on disk for song '{song_id}'.",
+            )
+
+        resolved_detail: JianpuDetailLevel = (
+            detail_level
+            if detail_level is not None
+            else (payload.detail_level if payload is not None else "clean")
+        )
+
+        # Locate stem_vocals (preferred) or normalized_wav / song audio for RMS & beat cues.
+        audio_path: Path | None = None
+        for asset_type in ("stem_vocals", "normalized_wav"):
+            asset = get_asset(cfg.db_path, song_id, asset_type)
+            if asset is not None:
+                cand = Path(asset["rel_path"])
+                if not cand.is_absolute():
+                    cand = cfg.data_dir / cand
+                if cand.is_file():
+                    audio_path = cand
+                    break
+        if audio_path is None:
+            audio_path = _resolve_song_audio_path(cfg, song)
+
+        song_dir = cfg.songs_dir / song_id
+        song_dir.mkdir(parents=True, exist_ok=True)
+        melody_path = song_dir / "melody_notes.json"
+
+        pitch_engine = str((pitch_asset.get("meta") or {}).get("engine") or "crepe_onnx")
+        time_signature = "4/4"
+        if melody_path.is_file():
+            try:
+                existing_melody = json.loads(melody_path.read_text(encoding="utf-8"))
+                if existing_melody.get("pitch_engine"):
+                    pitch_engine = str(existing_melody["pitch_engine"])
+                if existing_melody.get("time_signature"):
+                    time_signature = str(existing_melody["time_signature"])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        try:
+            contour = load_pitch_contour(pitch_path)
+            quantized = segment_pitch_contour(
+                contour,
+                audio_path=audio_path,
+                grid_subdivision=8,
+                detail_level=resolved_detail,
+            )
+        except EngineNotInstalledError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+        melody_payload = {
+            "tempo_bpm": quantized.tempo_bpm,
+            "beat_offset_sec": quantized.beat_offset_sec,
+            "time_signature": time_signature,
+            "detail_level": resolved_detail,
+            "pitch_engine": pitch_engine,
+            "notes": [
+                {
+                    "start_sec": round(float(note.start_sec), 4),
+                    "end_sec": round(float(note.end_sec), 4),
+                    "midi": int(note.midi),
+                    "confidence": round(float(note.confidence), 4),
+                }
+                for note in quantized.notes
+            ],
+        }
+        melody_path.write_text(
+            json.dumps(melody_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        try:
+            melody_rel = melody_path.resolve().relative_to(cfg.data_dir.resolve()).as_posix()
+        except ValueError:
+            melody_rel = f"songs/{song_id}/melody_notes.json"
+
+        upsert_asset(
+            cfg.db_path,
+            song_id=song_id,
+            asset_type="melody_notes_json",
+            rel_path=melody_rel,
+            meta={
+                "note_count": len(quantized.notes),
+                "tempo_bpm": quantized.tempo_bpm,
+                "beat_offset_sec": quantized.beat_offset_sec,
+                "time_signature": time_signature,
+                "detail_level": resolved_detail,
+                "pitch_engine": pitch_engine,
+            },
+        )
+        return RequantizeResponse(
+            song_id=song_id,
+            detail_level=resolved_detail,
+            note_count=len(quantized.notes),
+            tempo_bpm=quantized.tempo_bpm,
+            beat_offset_sec=quantized.beat_offset_sec,
+            time_signature=time_signature,
+        )
+
     @api.get("/songs/{song_id}/stems/{stem}", tags=["songs"])
     def get_song_stem(song_id: str, stem: StemName) -> FileResponse:
         song = get_song_detail(cfg.db_path, song_id)
@@ -1251,6 +1405,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         melody_notes: list[NoteEvent] | None = None
         tempo_bpm: float | None = None
+        beat_offset_sec: float | None = None
+        time_signature: str | None = None
+        jianpu_detail_level: str | None = None
+
+        raw_chord_tempo = payload.get("tempo_bpm")
+        if raw_chord_tempo is not None:
+            try:
+                tempo_bpm = float(raw_chord_tempo)
+            except (TypeError, ValueError):
+                tempo_bpm = None
+        raw_chord_offset = payload.get("beat_offset_sec")
+        if raw_chord_offset is not None:
+            try:
+                beat_offset_sec = float(raw_chord_offset)
+            except (TypeError, ValueError):
+                beat_offset_sec = None
+        if payload.get("time_signature"):
+            time_signature = str(payload["time_signature"])
+
         melody_asset = get_asset(cfg.db_path, song_id, "melody_notes_json")
         if melody_asset is not None:
             melody_path = Path(melody_asset["rel_path"])
@@ -1262,6 +1435,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raw_tempo = melody_payload.get("tempo_bpm")
                     if raw_tempo is not None:
                         tempo_bpm = float(raw_tempo)
+                    raw_offset = melody_payload.get("beat_offset_sec")
+                    if raw_offset is not None:
+                        beat_offset_sec = float(raw_offset)
+                    if melody_payload.get("time_signature"):
+                        time_signature = str(melody_payload["time_signature"])
+                    if melody_payload.get("detail_level") in {"clean", "detailed"}:
+                        jianpu_detail_level = str(melody_payload["detail_level"])
                     parsed_notes: list[NoteEvent] = []
                     for item in melody_payload.get("notes") or []:
                         midi_val = int(item["midi"])
@@ -1286,9 +1466,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         )
                     if parsed_notes:
                         melody_notes = parsed_notes
+                        if jianpu_detail_level is None:
+                            jianpu_detail_level = "clean"
                 except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                     melody_notes = None
-                    tempo_bpm = None
 
         original_key_raw = payload.get("original_key") or song.get("original_key")
         original_key = str(original_key_raw).strip() if original_key_raw else None
@@ -1306,6 +1487,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             line_start_snap_sec=line_start_snap_sec,
             melody_notes=melody_notes,
             tempo_bpm=tempo_bpm,
+            beat_offset_sec=beat_offset_sec,
+            time_signature=time_signature or "4/4",
+            jianpu_detail_level=jianpu_detail_level,
         )
 
         audio_src: str | None = None

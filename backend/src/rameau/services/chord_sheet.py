@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Sequence
@@ -114,6 +115,14 @@ class InlineChord:
 
 
 @dataclass(frozen=True, slots=True)
+class Barline:
+    """Standard musical barline timestamp and 1-based measure number within a line."""
+
+    time_sec: float
+    bar_number: int
+
+
+@dataclass(frozen=True, slots=True)
 class SheetLine:
     """A single rendered row in an aligned chord sheet (lyric or instrumental)."""
 
@@ -125,6 +134,7 @@ class SheetLine:
     chords: list[InlineChord]
     jianpu_text: str | None = None
     jianpu_notes: list[JianpuNote] = field(default_factory=list)
+    barlines: list[Barline] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +155,10 @@ class AlignedChordSheet:
     has_lyrics: bool
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
+    tempo_bpm: float | None = None
+    time_signature: str | None = None
+    beat_offset_sec: float | None = None
+    jianpu_detail_level: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,6 +507,93 @@ def _prepare_sheet_jianpu(
     return jianpu_notes, jianpu_key_header, True
 
 
+def _parse_beats_per_bar(time_signature: str | None) -> int:
+    if not time_signature:
+        return 4
+    parts = time_signature.strip().split("/", 1)
+    try:
+        num = int(parts[0])
+        return num if 1 <= num <= 12 else 4
+    except ValueError:
+        return 4
+
+
+def _compute_line_barlines(
+    start_sec: float,
+    end_sec: float,
+    *,
+    tempo_bpm: float | None,
+    beat_offset_sec: float | None,
+    time_signature: str | None,
+) -> list[Barline]:
+    """Compute standard musical barline timestamps falling inside `[start_sec, end_sec]`."""
+    if tempo_bpm is None or not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0:
+        return []
+    if end_sec <= start_sec:
+        return []
+    beats_per_bar = _parse_beats_per_bar(time_signature)
+    bar_sec = float(beats_per_bar) * 60.0 / float(tempo_bpm)
+    if not math.isfinite(bar_sec) or bar_sec <= 0.0:
+        return []
+
+    raw_phase = (
+        float(beat_offset_sec)
+        if beat_offset_sec is not None and math.isfinite(beat_offset_sec)
+        else 0.0
+    )
+    phase = raw_phase % bar_sec
+    if abs(phase - bar_sec) < 1e-6:
+        phase = 0.0
+
+    k_min = max(0, math.ceil((start_sec - 1e-6 - phase) / bar_sec))
+    k_max = math.floor((end_sec + 1e-6 - phase) / bar_sec)
+    if k_max < k_min:
+        return []
+
+    bars: list[Barline] = []
+    for k in range(k_min, k_max + 1):
+        t = phase + k * bar_sec
+        if t < start_sec - 1e-6 or t > end_sec + 1e-6:
+            continue
+        clamped_t = round(max(start_sec, min(end_sec, t)), 3)
+        bars.append(Barline(time_sec=clamped_t, bar_number=k + 1))
+    return bars
+
+
+def _attach_barlines(
+    lines: Sequence[SheetLine],
+    *,
+    tempo_bpm: float | None,
+    beat_offset_sec: float | None,
+    time_signature: str | None,
+) -> list[SheetLine]:
+    if tempo_bpm is None or not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0:
+        return list(lines)
+    out: list[SheetLine] = []
+    for line in lines:
+        barlines = _compute_line_barlines(
+            line.start_sec,
+            line.end_sec,
+            tempo_bpm=tempo_bpm,
+            beat_offset_sec=beat_offset_sec,
+            time_signature=time_signature,
+        )
+        out.append(
+            SheetLine(
+                kind=line.kind,
+                label=line.label,
+                start_sec=line.start_sec,
+                end_sec=line.end_sec,
+                text=line.text,
+                chords=line.chords,
+                jianpu_text=line.jianpu_text,
+                jianpu_notes=line.jianpu_notes,
+                barlines=barlines,
+            )
+        )
+    return out
+
+
 def align_chords_and_lyrics(
     chords: Sequence[ChordSegment | dict[str, Any]],
     lrc_text: str | None = None,
@@ -507,6 +608,9 @@ def align_chords_and_lyrics(
     min_chord_duration_sec: float = 0.15,
     melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
     tempo_bpm: float | None = None,
+    beat_offset_sec: float | None = None,
+    time_signature: str | None = "4/4",
+    jianpu_detail_level: str | None = None,
 ) -> AlignedChordSheet:
     """Align timestamped chord segments with optional LRC lyrics into a structured chord sheet."""
     if capo < 0:
@@ -566,6 +670,18 @@ def align_chords_and_lyrics(
         tempo_bpm=tempo_bpm,
     )
 
+    resolved_tempo_bpm = (
+        round(float(tempo_bpm), 2)
+        if tempo_bpm is not None and math.isfinite(tempo_bpm) and tempo_bpm > 0.0
+        else None
+    )
+    resolved_time_sig = (time_signature or "4/4") if resolved_tempo_bpm is not None else None
+    resolved_beat_offset = (
+        round(float(beat_offset_sec), 4)
+        if beat_offset_sec is not None and math.isfinite(beat_offset_sec)
+        else (0.0 if resolved_tempo_bpm is not None else None)
+    )
+
     if not sung_lines:
         non_n = [c for c in timed_chords if c.chord != "N"]
         chart_lines: list[SheetLine] = []
@@ -580,6 +696,12 @@ def align_chords_and_lyrics(
                     jianpu_notes=jianpu_notes,
                 )
             )
+        chart_lines = _attach_barlines(
+            chart_lines,
+            tempo_bpm=resolved_tempo_bpm,
+            beat_offset_sec=resolved_beat_offset,
+            time_signature=resolved_time_sig,
+        )
         return AlignedChordSheet(
             title=clean_title,
             artist=clean_artist,
@@ -595,6 +717,10 @@ def align_chords_and_lyrics(
             has_lyrics=False,
             jianpu_key_header=jianpu_key_header,
             has_jianpu=has_jianpu,
+            tempo_bpm=resolved_tempo_bpm,
+            time_signature=resolved_time_sig,
+            beat_offset_sec=resolved_beat_offset,
+            jianpu_detail_level=jianpu_detail_level,
         )
 
     sheet_lines: list[SheetLine] = []
@@ -648,6 +774,24 @@ def align_chords_and_lyrics(
                 if trailing_chords:
                     t_end = est_end
             final_sung_end = t_end
+
+        # Trailing interlude splitting when vocal ends >= 2.0s before line end on >= 3.5s lines.
+        original_t_end = t_end
+        trailing_interlude_span: tuple[float, float] | None = None
+        if jianpu_notes and (t_end - t_start) >= 3.5:
+            raw_line_notes = filter_line_jianpu_notes(jianpu_notes, t_start, t_end)
+            if raw_line_notes:
+                last_note_end = max(n.end_sec for n in raw_line_notes)
+                if last_note_end > t_start and (t_end - last_note_end) >= 2.0:
+                    trimmed_end = min(t_end, last_note_end + 0.45)
+                    if trimmed_end > t_start + 0.1 and (t_end - trimmed_end) >= 1.0:
+                        if interlude_gap is not None:
+                            interlude_gap = (trimmed_end, interlude_gap[1])
+                        else:
+                            trailing_interlude_span = (trimmed_end, t_end)
+                            if next_line is None:
+                                final_sung_end = original_t_end
+                        t_end = trimmed_end
 
         effective_dur = max(t_end - t_start, 0.01)
         inline_chords: list[InlineChord] = []
@@ -740,7 +884,64 @@ def align_chords_and_lyrics(
             )
         )
 
-        # 3. Interlude between sung lines
+        # 3. Trailing interlude split from current line, or interlude gap between sung lines
+        if trailing_interlude_span is not None:
+            gap_start, gap_end = trailing_interlude_span
+            gap_cutoff = (
+                gap_end - max(line_start_snap_sec, _END_GUARD_SEC)
+                if next_line is not None
+                else gap_end - _END_GUARD_SEC
+            )
+            trailing_chords_list: list[_TimedChord] = []
+            for c_idx, chord in enumerate(timed_chords):
+                if chord.chord == "N" or c_idx in consumed_indices:
+                    continue
+                if (gap_start - _END_GUARD_SEC) < chord.start_sec < gap_cutoff:
+                    trailing_chords_list.append(chord)
+                    consumed_indices.add(c_idx)
+            trailing_inline: list[InlineChord] = []
+            if not trailing_chords_list or trailing_chords_list[0].start_sec > gap_start + 0.15:
+                active_gap = _find_active_chord(timed_chords, gap_start)
+                if active_gap is not None and active_gap[1].chord != "N":
+                    c_active = active_gap[1]
+                    trailing_inline.append(
+                        InlineChord(
+                            char_index=0,
+                            chord=c_active.chord,
+                            original_chord=c_active.original_chord,
+                            timestamp_sec=round(gap_start, 3),
+                        )
+                    )
+            for c in trailing_chords_list:
+                trailing_inline.append(
+                    InlineChord(
+                        char_index=len(trailing_inline),
+                        chord=c.chord,
+                        original_chord=c.original_chord,
+                        timestamp_sec=round(c.start_sec, 3),
+                    )
+                )
+            trailing_notes = (
+                filter_line_jianpu_notes(jianpu_notes, gap_start, gap_end)
+                if jianpu_notes is not None
+                else []
+            )
+            trailing_jianpu = (
+                " ".join(n.text_token for n in trailing_notes) if trailing_notes else None
+            )
+            sheet_lines.append(
+                SheetLine(
+                    kind="instrumental",
+                    label="Interlude",
+                    start_sec=round(gap_start, 3),
+                    end_sec=round(gap_end, 3),
+                    text="",
+                    chords=trailing_inline,
+                    jianpu_text=trailing_jianpu,
+                    jianpu_notes=trailing_notes,
+                )
+            )
+
         if interlude_gap is not None:
             gap_start, gap_end = interlude_gap
             gap_cutoff = gap_end - max(line_start_snap_sec, _END_GUARD_SEC)
@@ -774,6 +975,13 @@ def align_chords_and_lyrics(
             _make_instrumental_line("Outro", outro_chords, jianpu_notes=jianpu_notes)
         )
 
+    sheet_lines = _attach_barlines(
+        sheet_lines,
+        tempo_bpm=resolved_tempo_bpm,
+        beat_offset_sec=resolved_beat_offset,
+        time_signature=resolved_time_sig,
+    )
+
     return AlignedChordSheet(
         title=clean_title,
         artist=clean_artist,
@@ -789,6 +997,10 @@ def align_chords_and_lyrics(
         has_lyrics=True,
         jianpu_key_header=jianpu_key_header,
         has_jianpu=has_jianpu,
+        tempo_bpm=resolved_tempo_bpm,
+        time_signature=resolved_time_sig,
+        beat_offset_sec=resolved_beat_offset,
+        jianpu_detail_level=jianpu_detail_level,
     )
 
 
@@ -1155,6 +1367,10 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
         "has_lyrics": sheet.has_lyrics,
         "jianpu_key_header": sheet.jianpu_key_header,
         "has_jianpu": sheet.has_jianpu,
+        "tempo_bpm": sheet.tempo_bpm,
+        "time_signature": sheet.time_signature,
+        "beat_offset_sec": sheet.beat_offset_sec,
+        "jianpu_detail_level": sheet.jianpu_detail_level,
         "lines": [
             {
                 "kind": line.kind,
@@ -1163,6 +1379,10 @@ def _sheet_to_embedded_dict(sheet: AlignedChordSheet) -> dict[str, Any]:
                 "end_sec": line.end_sec,
                 "text": line.text,
                 "jianpu_text": line.jianpu_text,
+                "barlines": [
+                    {"time_sec": b.time_sec, "bar_number": b.bar_number}
+                    for b in line.barlines
+                ],
                 "chords": [
                     {
                         "char_index": ic.char_index,

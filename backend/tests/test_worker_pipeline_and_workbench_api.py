@@ -12,10 +12,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from rameau import main as main_module
 from rameau import worker as worker_module
 from rameau.config import Settings
 from rameau.db import connect, init_db
 from rameau.engines.chordino import ChordExtractionResult, ChordSegment
+from rameau.engines.crepe_pitch import save_pitch_contour
 from rameau.engines.key_align import KeyEstimate
 from rameau.engines.quantizer import MelodyQuantizationResult, NoteEvent
 from rameau.engines.vocal_sep import VocalSeparationResult
@@ -34,6 +36,7 @@ from rameau.services.songs import (
     get_asset,
     get_song_detail,
     update_song_status,
+    upsert_asset,
 )
 from rameau.worker import Worker, default_handlers
 
@@ -185,20 +188,29 @@ def _install_fake_audio_engines(
         *,
         audio_path: Path | None = None,
         grid_subdivision: int = 16,
+        detail_level: str = "clean",
     ) -> MelodyQuantizationResult:
         del contour
         recorded["quantize_calls"].append(
-            {"audio_path": audio_path, "grid_subdivision": grid_subdivision}
+            {
+                "audio_path": audio_path,
+                "grid_subdivision": grid_subdivision,
+                "detail_level": detail_level,
+            }
         )
+        notes = [
+            NoteEvent(0.5, 1.0, 60, 60.05, 0.95, beats=1.0, start_beat=1.0),
+            NoteEvent(1.0, 1.5, 64, 63.98, 0.92, beats=1.0, start_beat=2.0),
+            NoteEvent(1.5, 2.0, 67, 67.01, 0.91, beats=1.0, start_beat=3.0),
+        ]
+        if detail_level == "detailed":
+            notes.append(NoteEvent(2.0, 2.1, 69, 69.0, 0.85, beats=0.5, start_beat=4.0))
         return MelodyQuantizationResult(
-            notes=[
-                NoteEvent(0.5, 1.0, 60, 60.05, 0.95, beats=1.0, start_beat=1.0),
-                NoteEvent(1.0, 1.5, 64, 63.98, 0.92, beats=1.0, start_beat=2.0),
-                NoteEvent(1.5, 2.0, 67, 67.01, 0.91, beats=1.0, start_beat=3.0),
-            ],
+            notes=notes,
             tempo_bpm=120.0,
             grid_subdivision=grid_subdivision,
             duration_sec=8.0,
+            beat_offset_sec=0.25,
         )
 
     monkeypatch.setattr(worker_module, "normalize_to_wav", _fake_normalize)
@@ -207,6 +219,7 @@ def _install_fake_audio_engines(
     monkeypatch.setattr(worker_module, "MdxVocalSeparator", _FakeMdxSeparator)
     monkeypatch.setattr(worker_module, "CrepePitchTracker", _FakeCrepeTracker)
     monkeypatch.setattr(worker_module, "segment_pitch_contour", _fake_segment_pitch_contour)
+    monkeypatch.setattr(main_module, "segment_pitch_contour", _fake_segment_pitch_contour)
     return recorded
 
 
@@ -355,6 +368,7 @@ def test_worker_analyze_audio_chains_vocals_and_payload_lrc(
     assert len(recorded["crepe_init"]) == 1
     assert recorded["crepe_init"][0]["intra_op_threads"] == settings.onnx_intra_threads
     assert recorded["quantize_calls"][0]["grid_subdivision"] == 8
+    assert recorded["quantize_calls"][0]["detail_level"] == "clean"
 
     song_dir = settings.songs_dir / song["id"]
     assert (song_dir / "lyrics.lrc").read_text(encoding="utf-8") == "[00:00.50]Line one\n"
@@ -363,6 +377,8 @@ def test_worker_analyze_audio_chains_vocals_and_payload_lrc(
     assert (song_dir / "vocal_pitch.npy").is_file()
     melody_data = json.loads((song_dir / "melody_notes.json").read_text(encoding="utf-8"))
     assert melody_data["tempo_bpm"] == 120.0
+    assert melody_data["beat_offset_sec"] == 0.25
+    assert melody_data["detail_level"] == "clean"
     assert melody_data["time_signature"] == "4/4"
     assert melody_data["pitch_engine"] == "crepe_onnx"
     assert len(melody_data["notes"]) == 3
@@ -636,9 +652,45 @@ def test_workbench_apis_upload_extract_stems_sheet_lyrics_and_delete(
         assert sheet_body["has_lyrics"] is True
         assert sheet_body["has_jianpu"] is True
         assert sheet_body["jianpu_key_header"] == "1=C"
+        assert sheet_body["tempo_bpm"] == 120.0
+        assert sheet_body["beat_offset_sec"] == 0.25
+        assert sheet_body["jianpu_detail_level"] == "clean"
         lyric_lines = [line for line in sheet_body["lines"] if line["kind"] == "lyric"]
         assert lyric_lines[0]["text"] == "Do Re Mi"
         assert lyric_lines[0]["jianpu_text"] is not None
+
+        # 4b. POST /requantize switches clean <-> detailed synchronously from cached vocal_pitch_npy
+        assert (
+            client.post("/api/v1/songs/missing/requantize", json={"detail_level": "detailed"}).status_code
+            == 404
+        )
+        assert (
+            client.post(f"/api/v1/songs/{cho_id}/requantize", json={"detail_level": "detailed"}).status_code
+            == 409
+        )
+        req_det = client.post(
+            f"/api/v1/songs/{song_id}/requantize",
+            json={"detail_level": "detailed"},
+        )
+        assert req_det.status_code == 200, req_det.text
+        det_body = req_det.json()
+        assert det_body["detail_level"] == "detailed"
+        assert det_body["tempo_bpm"] == 120.0
+        assert det_body["beat_offset_sec"] == 0.25
+        assert det_body["note_count"] >= 3
+
+        sheet_det = client.get(f"/api/v1/songs/{song_id}/sheet")
+        assert sheet_det.status_code == 200
+        assert sheet_det.json()["jianpu_detail_level"] == "detailed"
+
+        req_clean = client.post(
+            f"/api/v1/songs/{song_id}/requantize",
+            params={"detail_level": "clean"},
+        )
+        assert req_clean.status_code == 200
+        assert req_clean.json()["detail_level"] == "clean"
+        assert req_clean.json()["note_count"] == 3
+        assert det_body["note_count"] == 4
 
         # 5. from-audio accepts extract_vocals and lrc_text
         from_audio_resp = client.post(
@@ -710,3 +762,60 @@ def test_spa_static_hosting_and_api_404_isolation(tmp_path: Path) -> None:
         unknown_api_root = client.get("/api/anything")
         assert unknown_api_root.status_code == 404
         assert unknown_api_root.json() == {"detail": "Not Found"}
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("numpy") is None,
+    reason="numpy is required for vocal_pitch.npy serialization",
+)
+def test_requantize_endpoint_real_contour_clean_vs_detailed(tmp_path: Path) -> None:
+    import numpy as np
+
+    settings = _make_settings(tmp_path)
+    settings.ensure_dirs()
+    init_db(settings.db_path)
+    app = create_app(settings)
+    song, _job = create_audio_song(
+        settings.db_path,
+        title="Real Requantize",
+        artist="Tester",
+        source_ref="/tmp/real.wav",
+    )
+    sid = song["id"]
+    sdir = settings.songs_dir / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    update_song_status(settings.db_path, sid, status="ready", original_key="C Major")
+
+    # Build real contour: D4 (0.30s) -> D#4 passing blip (0.10s) -> E4 (0.30s)
+    times = np.arange(80, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(80, dtype=np.float64)
+    midi_vals[0:30] = 62.0
+    midi_vals[30:40] = 63.0
+    midi_vals[40:70] = 64.0
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    confs = np.where(midi_vals > 0.0, 0.92, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    save_pitch_contour(sdir / "vocal_pitch.npy", contour)
+    upsert_asset(
+        settings.db_path,
+        song_id=sid,
+        asset_type="vocal_pitch_npy",
+        rel_path=f"songs/{sid}/vocal_pitch.npy",
+        meta={"engine": "crepe_onnx"},
+    )
+
+    with TestClient(app) as client:
+        res_clean = client.post(
+            f"/api/v1/songs/{sid}/requantize",
+            json={"detail_level": "clean"},
+        )
+        assert res_clean.status_code == 200, res_clean.text
+        assert res_clean.json()["note_count"] == 2
+
+        res_detailed = client.post(
+            f"/api/v1/songs/{sid}/requantize",
+            json={"detail_level": "detailed"},
+        )
+        assert res_detailed.status_code == 200, res_detailed.text
+        assert res_detailed.json()["note_count"] == 3
