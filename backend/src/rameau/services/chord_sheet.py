@@ -461,26 +461,41 @@ def estimate_lrc_vocal_offset(
     )
     first_sung_start = sung_lines[0].start_sec
 
+    # Mean-center both envelopes (Pearson correlation) so continuously sung tracks
+    # with high duty cycle are not drowned by a constant DC overlap baseline.
+    v_centered = v_env - float(v_env.mean())
+    l_centered = l_env - float(l_env.mean())
+    norm_denom = float(np.linalg.norm(v_centered) * np.linalg.norm(l_centered))
+    if norm_denom <= 1e-9:
+        return 0.0
+    total_sustained = max(20.0, float(sustained_cumsum[-1]))
+
     def _score_delta(delta: float) -> float:
         shift_bins = round(delta / dt)
         if shift_bins == 0:
-            overlap = float(np.dot(v_env, l_env))
+            corr = float(np.dot(v_centered, l_centered)) / norm_denom
         elif shift_bins > 0:
             if shift_bins >= n_bins:
-                overlap = 0.0
+                corr = 0.0
             else:
-                overlap = float(np.dot(v_env[shift_bins:], l_env[: n_bins - shift_bins]))
+                corr = (
+                    float(np.dot(v_centered[shift_bins:], l_centered[: n_bins - shift_bins]))
+                    / norm_denom
+                )
         else:
             neg = -shift_bins
             if neg >= n_bins:
-                overlap = 0.0
+                corr = 0.0
             else:
-                overlap = float(np.dot(v_env[: n_bins - neg], l_env[neg:]))
+                corr = (
+                    float(np.dot(v_centered[: n_bins - neg], l_centered[neg:]))
+                    / norm_denom
+                )
 
         first_shifted = max(0.0, first_sung_start + delta)
         first_bin = max(0, min(n_bins, round(first_shifted / dt)))
-        pre_vocal_bins = float(sustained_cumsum[first_bin])
-        return overlap - 2.0 * pre_vocal_bins
+        pre_vocal_ratio = float(sustained_cumsum[first_bin]) / total_sustained
+        return corr - 1.5 * pre_vocal_ratio
 
     score_zero = _score_delta(0.0)
     best_delta = 0.0
@@ -500,10 +515,10 @@ def estimate_lrc_vocal_offset(
     if abs(best_rounded) < 0.20:
         return 0.0
     if score_zero <= 0.0:
-        if best_score > score_zero + 1e-6 and best_score > 0.0:
+        if best_score > score_zero + 0.08 and best_score > 0.10:
             return best_rounded
         return 0.0
-    if best_score >= score_zero * 1.12:
+    if best_score >= score_zero * 1.12 and (best_score - score_zero) >= 0.05:
         return best_rounded
     return 0.0
 
