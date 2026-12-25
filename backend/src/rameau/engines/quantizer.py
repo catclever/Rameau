@@ -596,6 +596,12 @@ def _coalesce_vibrato_segments(
                 gap = max(0.0, starts[j] - ends[j - 1])
                 if gap > max_vib_gap or durs[j] > max_vib_seg_dur:
                     break
+                # Never merge two separately articulated syllables across an unvoiced break
+                # with a fresh vocal onset (e.g. "I" -> "am").
+                if gap >= 0.03 and _has_onset_near(
+                    onset_times, ends[j - 1] - 0.03, starts[j] + 0.04
+                ):
+                    break
                 cand_min = min(run_min, medians[j])
                 cand_max = max(run_max, medians[j])
                 if (cand_max - cand_min) > max_vib_span_st:
@@ -604,7 +610,6 @@ def _coalesce_vibrato_segments(
                 if (
                     abs(medians[j] - medians[j - 1]) >= 0.9
                     and _has_onset_near(onset_times, ends[j - 1] - 0.03, starts[j] + 0.03)
-                    and j == i + 1
                 ):
                     break
                 run_min = cand_min

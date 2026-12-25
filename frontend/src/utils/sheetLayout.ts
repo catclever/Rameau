@@ -326,10 +326,23 @@ export function alignLineSyllablesToNotes(
       for (let i = 0; i < n; i += 1) {
         starts.push(notes[0].start_sec + (cumStarts[i] / totalSyllables) * span);
       }
+    } else if (m >= n) {
+      // At least as many notes as tokens: ALWAYS snap every token cleanly to the exact
+      // left edge (start_sec) of a distinct note, weighted by cumulative syllable count
+      // so multi-syllable words ("music"=2, "piano"=3) naturally span their extra notes!
+      let prevIdx = -1;
+      for (let i = 0; i < n; i += 1) {
+        const remainingTokens = n - 1 - i;
+        const minIdx = prevIdx + 1;
+        const maxIdx = m - 1 - remainingTokens;
+        const idealIdx = Math.round((cumStarts[i] / totalSyllables) * m);
+        const chosenIdx = Math.max(minIdx, Math.min(maxIdx, idealIdx));
+        starts.push(notes[chosenIdx].start_sec);
+        prevIdx = chosenIdx;
+      }
     } else {
-      // Continuous note-span interpolation: treat note k as occupying [k, k + 1]
-      // over [notes[k].start_sec, notes[k].end_sec]. This guarantees strictly monotonic,
-      // collision-free placement AND preserves trailing multi-syllable spans ("piano" = 3).
+      // Fewer notes than tokens (e.g. a long sustained note carrying 2 fast words):
+      // smoothly subdivide across note spans with light onset snapping.
       for (let i = 0; i < n; i += 1) {
         const u = (cumStarts[i] / totalSyllables) * m;
         const idx = Math.min(m - 1, Math.max(0, Math.floor(u)));
@@ -337,8 +350,6 @@ export function alignLineSyllablesToNotes(
         const note = notes[idx];
         const nextOnset = idx + 1 < m ? notes[idx + 1].start_sec : note.end_sec;
         const noteSpan = Math.max(0.04, Math.min(note.end_sec, nextOnset) - note.start_sec);
-        // Snap lightly to exact note onset when very close (<= 0.22 of a note slot)
-        // provided it stays strictly after the previous token's start.
         const candidate = frac <= 0.22 ? note.start_sec : note.start_sec + frac * noteSpan;
         const prevStart = starts.length > 0 ? starts[starts.length - 1] : -Infinity;
         starts.push(candidate > prevStart + 0.02 ? candidate : note.start_sec + frac * noteSpan);
