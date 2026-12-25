@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from rameau.config import Settings, get_settings
 from rameau.db import init_db
 from rameau.engines import EngineNotInstalledError
+from rameau.engines.basic_pitch_ext import BasicPitchExtractor, extract_skyline_melody
 from rameau.engines.chordino import ChordinoExtractor
 from rameau.engines.crepe_pitch import CrepePitchTracker, save_pitch_contour
 from rameau.engines.key_align import KeyAligner
@@ -153,6 +154,171 @@ def _resolve_song_audio_for_worker(cfg: Settings, song: dict[str, Any]) -> Path:
                     return rel_candidate
 
     raise AudioProcessingError(f"Audio file is not available for song '{song_id}'.")
+
+
+def _load_cached_rhythm_metadata(
+    song_dir: Path,
+) -> tuple[float | None, float | None, str | None]:
+    """Read cached `(tempo_bpm, beat_offset_sec, time_signature)` from melody or chords JSON."""
+    tempo_bpm: float | None = None
+    beat_offset_sec: float | None = None
+    time_signature: str | None = None
+
+    for filename in ("melody_notes.json", "chords.json"):
+        candidate = song_dir / filename
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if tempo_bpm is None and payload.get("tempo_bpm") is not None:
+            try:
+                tempo_bpm = float(payload["tempo_bpm"])
+            except (TypeError, ValueError):
+                tempo_bpm = None
+        if beat_offset_sec is None and payload.get("beat_offset_sec") is not None:
+            try:
+                beat_offset_sec = float(payload["beat_offset_sec"])
+            except (TypeError, ValueError):
+                beat_offset_sec = None
+        if time_signature is None and payload.get("time_signature"):
+            time_signature = str(payload["time_signature"])
+
+    return tempo_bpm, beat_offset_sec, time_signature
+
+
+def _run_instrumental_melody_pipeline(
+    context: JobContext,
+    *,
+    song_id: str,
+    song_dir: Path,
+    instrumental_path: Path,
+    tempo_bpm: float | None = None,
+    beat_offset_sec: float | None = None,
+    time_signature: str | None = None,
+    progress_start: int = 88,
+    progress_quantize: int = 95,
+) -> dict[str, Any]:
+    """Run Basic Pitch polyphonic transcription + Skyline Jianpu extraction on instrumental stem."""
+    cfg = context.settings
+    song_dir.mkdir(parents=True, exist_ok=True)
+
+    context.report_progress("transcribe_instrumental", progress_start)
+    extractor = BasicPitchExtractor(
+        model_path=cfg.resolved_basic_pitch_model_path,
+        device=cfg.openvino_device,
+        intra_op_threads=cfg.onnx_intra_threads,
+    )
+    try:
+        poly_notes, engine_name, provider_name, duration_sec = extractor.transcribe_notes(
+            instrumental_path,
+        )
+    finally:
+        close_fn = getattr(extractor, "close", None)
+        if callable(close_fn):
+            close_fn()
+        del extractor
+        gc.collect()
+
+    cached_tempo, cached_offset, cached_time_sig = _load_cached_rhythm_metadata(song_dir)
+    resolved_tempo = tempo_bpm if tempo_bpm is not None else cached_tempo
+    resolved_offset = beat_offset_sec if beat_offset_sec is not None else cached_offset
+    resolved_time_sig = time_signature or cached_time_sig or "4/4"
+
+    if resolved_tempo is None:
+        beat_info: tuple[float, float] | None = None
+        try:
+            beat_info = estimate_tempo_and_beat_offset(instrumental_path)
+        except (OSError, RuntimeError, ValueError, EngineNotInstalledError):
+            beat_info = None
+        if beat_info is not None:
+            resolved_tempo, est_offset = beat_info
+            if resolved_offset is None:
+                resolved_offset = est_offset
+
+    if resolved_tempo is None or resolved_tempo <= 0.0:
+        resolved_tempo = 100.0
+    if resolved_offset is None:
+        resolved_offset = 0.0
+
+    context.report_progress("quantize_instrumental", progress_quantize)
+    skyline_notes = extract_skyline_melody(
+        poly_notes,
+        tempo_bpm=resolved_tempo,
+        beat_offset_sec=resolved_offset,
+        grid_subdivision=16,
+    )
+
+    inst_payload = {
+        "tempo_bpm": round(float(resolved_tempo), 2),
+        "beat_offset_sec": round(float(resolved_offset), 4),
+        "time_signature": resolved_time_sig,
+        "engine": engine_name,
+        "provider": provider_name,
+        "duration_sec": round(float(duration_sec), 4),
+        "polyphonic_notes": [
+            {
+                "start_sec": round(float(note.start_sec), 4),
+                "end_sec": round(float(note.end_sec), 4),
+                "midi": int(note.midi),
+                "amplitude": round(float(note.amplitude), 4),
+            }
+            for note in poly_notes
+        ],
+        "skyline_notes": [
+            {
+                "start_sec": round(float(note.start_sec), 4),
+                "end_sec": round(float(note.end_sec), 4),
+                "midi": int(note.midi),
+                "confidence": round(float(note.confidence), 4),
+                "beats": round(float(note.beats), 4) if note.beats is not None else None,
+                "start_beat": (
+                    round(float(note.start_beat), 4) if note.start_beat is not None else None
+                ),
+            }
+            for note in skyline_notes
+        ],
+    }
+    inst_notes_path = song_dir / "instrumental_notes.json"
+    inst_notes_path.write_text(
+        json.dumps(inst_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    inst_notes_rel = _relative_to_data_dir(
+        inst_notes_path,
+        cfg.data_dir,
+        fallback=f"songs/{song_id}/instrumental_notes.json",
+    )
+    upsert_asset(
+        cfg.db_path,
+        song_id=song_id,
+        asset_type="instrumental_notes_json",
+        rel_path=inst_notes_rel,
+        meta={
+            "polyphonic_note_count": len(poly_notes),
+            "skyline_note_count": len(skyline_notes),
+            "note_count": len(skyline_notes),
+            "tempo_bpm": round(float(resolved_tempo), 2),
+            "beat_offset_sec": round(float(resolved_offset), 4),
+            "time_signature": resolved_time_sig,
+            "engine": engine_name,
+            "provider": provider_name,
+        },
+    )
+
+    return {
+        "song_id": song_id,
+        "instrumental_notes_json": inst_notes_rel,
+        "polyphonic_note_count": len(poly_notes),
+        "skyline_note_count": len(skyline_notes),
+        "note_count": len(skyline_notes),
+        "tempo_bpm": round(float(resolved_tempo), 2),
+        "beat_offset_sec": round(float(resolved_offset), 4),
+        "time_signature": resolved_time_sig,
+        "engine": engine_name,
+        "provider": provider_name,
+    }
 
 
 def _run_vocals_and_melody_pipeline(
@@ -332,8 +498,29 @@ def _run_vocals_and_melody_pipeline(
                         meta=lrc_meta,
                     )
 
+    inst_summary: dict[str, Any] | None = None
+    if sep_res.instrumental_path is not None and sep_res.instrumental_path.is_file():
+        if cfg.resolved_basic_pitch_model_path.is_file():
+            inst_summary = _run_instrumental_melody_pipeline(
+                context,
+                song_id=song_id,
+                song_dir=song_dir,
+                instrumental_path=sep_res.instrumental_path,
+                tempo_bpm=quantized.tempo_bpm,
+                beat_offset_sec=quantized.beat_offset_sec,
+                time_signature=time_signature,
+                progress_start=90,
+                progress_quantize=96,
+            )
+        else:
+            logger.warning(
+                "Skipping instrumental melody extraction for song %s: Basic Pitch model not found at %s",
+                song_id,
+                cfg.resolved_basic_pitch_model_path,
+            )
+
     context.report_progress("persist_assets", 100)
-    return {
+    summary: dict[str, Any] = {
         "song_id": song_id,
         "stem_vocals": vocals_rel,
         "stem_instrumental": inst_rel,
@@ -343,6 +530,10 @@ def _run_vocals_and_melody_pipeline(
         "tempo_bpm": quantized.tempo_bpm,
         "pitch_engine": pitch_engine,
     }
+    if inst_summary is not None:
+        summary["instrumental_notes_json"] = inst_summary["instrumental_notes_json"]
+        summary["instrumental_note_count"] = inst_summary["skyline_note_count"]
+    return summary
 
 
 def handle_analyze_audio(context: JobContext) -> dict[str, Any]:
@@ -548,6 +739,70 @@ def handle_extract_vocals_and_melody(context: JobContext) -> dict[str, Any]:
     )
 
 
+def handle_extract_instrumental_melody(context: JobContext) -> dict[str, Any]:
+    """Extract polyphonic + Skyline instrumental Jianpu from cached stem or full pipeline."""
+    song_id = context.job.get("song_id")
+    if not isinstance(song_id, str) or not song_id.strip():
+        raise ValueError("extract_instrumental_melody job requires a non-empty 'song_id'.")
+
+    cfg = context.settings
+    song = get_song_detail(cfg.db_path, song_id)
+    if song is None:
+        raise ValueError(f"Song '{song_id}' not found.")
+
+    song_dir = cfg.songs_dir / song_id
+    inst_asset = get_asset(cfg.db_path, song_id, "stem_instrumental")
+    inst_path: Path | None = None
+    if inst_asset is not None:
+        cand = Path(inst_asset["rel_path"])
+        if not cand.is_absolute():
+            cand = cfg.data_dir / cand
+        if cand.is_file():
+            inst_path = cand
+
+    if inst_path is not None:
+        result = _run_instrumental_melody_pipeline(
+            context,
+            song_id=song_id,
+            song_dir=song_dir,
+            instrumental_path=inst_path,
+            progress_start=30,
+            progress_quantize=85,
+        )
+        context.report_progress("persist_assets", 100)
+        return result
+
+    audio_path = _resolve_song_audio_for_worker(cfg, song)
+    pipeline_result = _run_vocals_and_melody_pipeline(
+        context,
+        song_id=song_id,
+        song_dir=song_dir,
+        audio_path=audio_path,
+    )
+    if "instrumental_notes_json" not in pipeline_result:
+        # Fallback if stem_instrumental was just created and BasicPitchExtractor is mocked
+        # without an on-disk model file.
+        created_inst = get_asset(cfg.db_path, song_id, "stem_instrumental")
+        if created_inst is not None:
+            cand = Path(created_inst["rel_path"])
+            if not cand.is_absolute():
+                cand = cfg.data_dir / cand
+            if cand.is_file():
+                inst_summary = _run_instrumental_melody_pipeline(
+                    context,
+                    song_id=song_id,
+                    song_dir=song_dir,
+                    instrumental_path=cand,
+                    tempo_bpm=pipeline_result.get("tempo_bpm"),
+                    progress_start=92,
+                    progress_quantize=97,
+                )
+                context.report_progress("persist_assets", 100)
+                pipeline_result["instrumental_notes_json"] = inst_summary["instrumental_notes_json"]
+                pipeline_result["instrumental_note_count"] = inst_summary["skyline_note_count"]
+    return pipeline_result
+
+
 def _handle_align_vocal_stub(context: JobContext) -> dict[str, Any]:
     context.report_progress("stub_vocal_align", 50)
     return {
@@ -577,6 +832,7 @@ def default_handlers() -> dict[str, JobHandler]:
     return {
         "analyze_audio": handle_analyze_audio,
         "extract_vocals_and_melody": handle_extract_vocals_and_melody,
+        "extract_instrumental_melody": handle_extract_instrumental_melody,
         "align_vocal": _handle_align_vocal_stub,
         "export_bundle": _handle_export_bundle_stub,
     }

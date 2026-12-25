@@ -135,6 +135,8 @@ class SheetLine:
     chords: list[InlineChord]
     jianpu_text: str | None = None
     jianpu_notes: list[JianpuNote] = field(default_factory=list)
+    instrumental_jianpu_text: str | None = None
+    instrumental_jianpu_notes: list[JianpuNote] = field(default_factory=list)
     barlines: list[Barline] = field(default_factory=list)
 
 
@@ -156,6 +158,8 @@ class AlignedChordSheet:
     has_lyrics: bool
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
+    has_instrumental_jianpu: bool = False
+    instrumental_note_count: int = 0
     tempo_bpm: float | None = None
     time_signature: str | None = None
     beat_offset_sec: float | None = None
@@ -674,12 +678,26 @@ def _find_active_chord(
     return None
 
 
+def _slice_jianpu_for_span(
+    notes: Sequence[JianpuNote] | None,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[list[JianpuNote], str | None]:
+    """Slice timed JianpuNote items for `[start_sec, end_sec)` and format space-joined text."""
+    if notes is None:
+        return [], None
+    line_notes = filter_line_jianpu_notes(notes, start_sec, end_sec)
+    line_text = " ".join(n.text_token for n in line_notes) if line_notes else None
+    return line_notes, line_text
+
+
 def _make_instrumental_line(
     label: str,
     chords: Sequence[_TimedChord],
     *,
     end_cap: float | None = None,
     jianpu_notes: Sequence[JianpuNote] | None = None,
+    instrumental_jianpu_notes: Sequence[JianpuNote] | None = None,
 ) -> SheetLine:
     start_sec = chords[0].start_sec
     raw_end = chords[-1].end_sec
@@ -694,12 +712,10 @@ def _make_instrumental_line(
         )
         for idx, c in enumerate(chords)
     ]
-    line_notes = (
-        filter_line_jianpu_notes(jianpu_notes, start_sec, end_sec)
-        if jianpu_notes is not None
-        else []
+    line_notes, jianpu_text = _slice_jianpu_for_span(jianpu_notes, start_sec, end_sec)
+    inst_notes, inst_text = _slice_jianpu_for_span(
+        instrumental_jianpu_notes, start_sec, end_sec
     )
-    jianpu_text = " ".join(n.text_token for n in line_notes) if line_notes else None
     return SheetLine(
         kind="instrumental",
         label=label,
@@ -709,6 +725,8 @@ def _make_instrumental_line(
         chords=inline,
         jianpu_text=jianpu_text,
         jianpu_notes=line_notes,
+        instrumental_jianpu_text=inst_text,
+        instrumental_jianpu_notes=inst_notes,
     )
 
 
@@ -838,6 +856,8 @@ def _attach_barlines(
                 chords=line.chords,
                 jianpu_text=line.jianpu_text,
                 jianpu_notes=line.jianpu_notes,
+                instrumental_jianpu_text=line.instrumental_jianpu_text,
+                instrumental_jianpu_notes=line.instrumental_jianpu_notes,
                 barlines=barlines,
             )
         )
@@ -857,6 +877,7 @@ def align_chords_and_lyrics(
     line_start_snap_sec: float = 0.12,
     min_chord_duration_sec: float = 0.15,
     melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
+    instrumental_melody_notes: Sequence[NoteEvent | JianpuNote] | None = None,
     tempo_bpm: float | None = None,
     beat_offset_sec: float | None = None,
     time_signature: str | None = "4/4",
@@ -947,6 +968,14 @@ def align_chords_and_lyrics(
         target_key=target_key,
         tempo_bpm=tempo_bpm,
     )
+    inst_jianpu_notes, inst_jianpu_key_header, has_instrumental_jianpu = _prepare_sheet_jianpu(
+        instrumental_melody_notes,
+        original_key=clean_orig_key,
+        target_key=target_key,
+        tempo_bpm=tempo_bpm,
+    )
+    effective_jianpu_key_header = jianpu_key_header or inst_jianpu_key_header
+    instrumental_note_count = len(inst_jianpu_notes) if inst_jianpu_notes else 0
 
     resolved_tempo_bpm = (
         round(float(tempo_bpm), 2)
@@ -984,6 +1013,7 @@ def align_chords_and_lyrics(
                     f"Bars {bar_start}-{bar_end}",
                     chunk,
                     jianpu_notes=jianpu_notes,
+                    instrumental_jianpu_notes=inst_jianpu_notes,
                 )
             )
         chart_lines = _attach_barlines(
@@ -1005,8 +1035,10 @@ def align_chords_and_lyrics(
             credits=credits,
             lines=chart_lines,
             has_lyrics=False,
-            jianpu_key_header=jianpu_key_header,
+            jianpu_key_header=effective_jianpu_key_header,
             has_jianpu=has_jianpu,
+            has_instrumental_jianpu=has_instrumental_jianpu,
+            instrumental_note_count=instrumental_note_count,
             tempo_bpm=resolved_tempo_bpm,
             time_signature=resolved_time_sig,
             beat_offset_sec=resolved_beat_offset,
@@ -1027,6 +1059,7 @@ def align_chords_and_lyrics(
                 intro_chords,
                 end_cap=first_sung_start,
                 jianpu_notes=jianpu_notes,
+                instrumental_jianpu_notes=inst_jianpu_notes,
             )
         )
 
@@ -1156,12 +1189,10 @@ def align_chords_and_lyrics(
                 )
             )
 
-        line_notes = (
-            filter_line_jianpu_notes(jianpu_notes, t_start, t_end)
-            if jianpu_notes is not None
-            else []
+        line_notes, line_jianpu = _slice_jianpu_for_span(jianpu_notes, t_start, t_end)
+        inst_line_notes, inst_line_jianpu = _slice_jianpu_for_span(
+            inst_jianpu_notes, t_start, t_end
         )
-        line_jianpu = " ".join(n.text_token for n in line_notes) if line_notes else None
         sheet_lines.append(
             SheetLine(
                 kind="lyric",
@@ -1172,6 +1203,8 @@ def align_chords_and_lyrics(
                 chords=inline_chords,
                 jianpu_text=line_jianpu,
                 jianpu_notes=line_notes,
+                instrumental_jianpu_text=inst_line_jianpu,
+                instrumental_jianpu_notes=inst_line_notes,
             )
         )
 
@@ -1212,13 +1245,11 @@ def align_chords_and_lyrics(
                         timestamp_sec=round(c.start_sec, 3),
                     )
                 )
-            trailing_notes = (
-                filter_line_jianpu_notes(jianpu_notes, gap_start, gap_end)
-                if jianpu_notes is not None
-                else []
+            trailing_notes, trailing_jianpu = _slice_jianpu_for_span(
+                jianpu_notes, gap_start, gap_end
             )
-            trailing_jianpu = (
-                " ".join(n.text_token for n in trailing_notes) if trailing_notes else None
+            trailing_inst_notes, trailing_inst_jianpu = _slice_jianpu_for_span(
+                inst_jianpu_notes, gap_start, gap_end
             )
             sheet_lines.append(
                 SheetLine(
@@ -1230,6 +1261,8 @@ def align_chords_and_lyrics(
                     chords=trailing_inline,
                     jianpu_text=trailing_jianpu,
                     jianpu_notes=trailing_notes,
+                    instrumental_jianpu_text=trailing_inst_jianpu,
+                    instrumental_jianpu_notes=trailing_inst_notes,
                 )
             )
 
@@ -1250,6 +1283,7 @@ def align_chords_and_lyrics(
                         gap_chords,
                         end_cap=gap_end,
                         jianpu_notes=jianpu_notes,
+                        instrumental_jianpu_notes=inst_jianpu_notes,
                     )
                 )
 
@@ -1263,7 +1297,12 @@ def align_chords_and_lyrics(
     ]
     if outro_chords:
         sheet_lines.append(
-            _make_instrumental_line("Outro", outro_chords, jianpu_notes=jianpu_notes)
+            _make_instrumental_line(
+                "Outro",
+                outro_chords,
+                jianpu_notes=jianpu_notes,
+                instrumental_jianpu_notes=inst_jianpu_notes,
+            )
         )
 
     sheet_lines = _attach_barlines(
@@ -1286,8 +1325,10 @@ def align_chords_and_lyrics(
         credits=credits,
         lines=sheet_lines,
         has_lyrics=True,
-        jianpu_key_header=jianpu_key_header,
+        jianpu_key_header=effective_jianpu_key_header,
         has_jianpu=has_jianpu,
+        has_instrumental_jianpu=has_instrumental_jianpu,
+        instrumental_note_count=instrumental_note_count,
         tempo_bpm=resolved_tempo_bpm,
         time_signature=resolved_time_sig,
         beat_offset_sec=resolved_beat_offset,

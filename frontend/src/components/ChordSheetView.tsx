@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import {
   exportSongSheetText,
-  requantizeSong,
   resolveApiError,
   updateSongLyrics,
   updateSongLyricsOffset,
@@ -20,7 +19,6 @@ import type {
   AlignedChordSheetResponse,
   BarlineResponse,
   InlineChordResponse,
-  JianpuDetailLevel,
   JianpuNoteResponse,
   JobResponse,
   SheetFormat,
@@ -58,6 +56,8 @@ interface ChordSheetViewProps {
   extractJob?: JobResponse | null;
   extracting?: boolean;
   onTriggerExtractVocals?: () => void;
+  extractingInstrumental?: boolean;
+  onTriggerExtractInstrumental?: () => void;
 }
 
 const JIANPU_TOKEN_RE = /^([#b]?)([1-7])('+|,+)?([._=])?$/;
@@ -128,6 +128,8 @@ function JianpuNoteRibbon({
   isCurrent,
   isPast,
   onSeek,
+  variant = "vocal",
+  topClass = "top-0.5 bottom-0.5",
 }: {
   note: JianpuNoteResponse;
   leftPct: number;
@@ -135,6 +137,8 @@ function JianpuNoteRibbon({
   isCurrent: boolean;
   isPast: boolean;
   onSeek: (sec: number) => void;
+  variant?: "vocal" | "instrumental";
+  topClass?: string;
 }) {
   const { hi, lo } = formatOctaveDots(note.octave_shift);
   const rhythm = classifyJianpuRhythm(note.beats);
@@ -158,6 +162,19 @@ function JianpuNoteRibbon({
           ? "-bottom-[7px]"
           : "-bottom-[3px]";
 
+  const colorClasses =
+    variant === "instrumental"
+      ? isCurrent
+        ? "bg-[#B37422] text-white border-[#B37422] font-bold z-10 shadow-2xs"
+        : isPast
+          ? "bg-[#B37422]/25 text-[#B37422] border-[#B37422]/70"
+          : "bg-[#B37422]/12 text-[#B37422]/90 border-[#B37422]/40 hover:bg-[#B37422]/25"
+      : isCurrent
+        ? "bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+        : isPast
+          ? "bg-patina/25 text-patina border-patina/70"
+          : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
+
   return (
     <button
       type="button"
@@ -165,18 +182,12 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
+      title={`${variant === "instrumental" ? "伴奏" : "人声"} ${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
         left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
       }}
-      className={`absolute top-0.5 bottom-0.5 flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${
-        isCurrent
-          ? "bg-patina text-white border-patina font-bold z-10 shadow-2xs"
-          : isPast
-            ? "bg-patina/25 text-patina border-patina/70"
-            : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25"
-      }`}
+      className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${colorClasses}`}
     >
       {/* Traditional printed Jianpu note symbol: hi-dots -> digit -> lo-dots -> underline(s) */}
       <span className="inline-flex items-center shrink-0 leading-none">
@@ -258,15 +269,32 @@ function JianpuNoteRibbon({
   );
 }
 
-function JianpuRow({ text }: { text: string }) {
+function JianpuRow({
+  text,
+  variant = "vocal",
+  trackLabel,
+}: {
+  text: string;
+  variant?: "vocal" | "instrumental";
+  trackLabel?: string;
+}) {
   const tokens = useMemo(() => text.trim().split(/\s+/).filter(Boolean), [text]);
+  const isInst = variant === "instrumental";
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-sm text-patina tabular-nums py-0.5">
+    <div
+      className={`flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-sm tabular-nums py-0.5 ${
+        isInst ? "text-[#B37422]" : "text-patina"
+      }`}
+    >
       <span
-        aria-hidden="true"
-        className="inline-flex h-5 w-5 items-center justify-center rounded bg-patina-tint text-[11px] font-bold text-patina"
+        aria-hidden={!trackLabel}
+        className={`inline-flex items-center justify-center rounded px-1.5 h-5 text-[10px] font-bold ${
+          isInst
+            ? "bg-[#FDF4E6] text-[#B37422]"
+            : "bg-patina-tint text-patina"
+        }`}
       >
-        ♪
+        {trackLabel ?? "♪"}
       </span>
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         {tokens.map((tok, i) => (
@@ -295,15 +323,15 @@ export function ChordSheetView({
   extractJob = null,
   extracting = false,
   onTriggerExtractVocals,
+  extractingInstrumental = false,
+  onTriggerExtractInstrumental,
 }: ChordSheetViewProps) {
   const [showChords, setShowChords] = useState(true);
   const [showJianpu, setShowJianpu] = useState(true);
+  const [showInstrumentalJianpu, setShowInstrumentalJianpu] = useState(true);
   const [showLyrics, setShowLyrics] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
   const [layoutMode, setLayoutMode] = useState<SheetLayoutMode>("phrase");
-  const [requantizingLevel, setRequantizingLevel] =
-    useState<JianpuDetailLevel | null>(null);
-  const [detailNotice, setDetailNotice] = useState<string | null>(null);
   const [updatingLyricOffset, setUpdatingLyricOffset] = useState(false);
 
   // Export menu state
@@ -556,8 +584,6 @@ export function ChordSheetView({
     }
   };
 
-  const currentDetailLevel: JianpuDetailLevel =
-    sheet?.jianpu_detail_level === "detailed" ? "detailed" : "clean";
   const currentLyricOffset = sheet?.lyric_offset_sec ?? 0;
 
   const handleLyricOffsetChange = async (nextOffset: number) => {
@@ -575,31 +601,6 @@ export function ChordSheetView({
       onAnnounce(resolveApiError(err));
     } finally {
       setUpdatingLyricOffset(false);
-    }
-  };
-
-  const handleRequantize = async (level: JianpuDetailLevel) => {
-    if (requantizingLevel || level === currentDetailLevel) return;
-    setRequantizingLevel(level);
-    setDetailNotice(null);
-    try {
-      const res = await requantizeSong(songId, level);
-      await onLyricsUpdated();
-      const msg =
-        level === "clean"
-          ? `精简模式 · ${res.note_count} 音`
-          : `详细模式 · ${res.note_count} 音`;
-      setDetailNotice(msg);
-      onAnnounce(`已切换至${msg}`);
-      window.setTimeout(() => {
-        setDetailNotice((cur) => (cur === msg ? null : cur));
-      }, 4000);
-    } catch (err) {
-      const errMsg = resolveApiError(err);
-      setDetailNotice(`切换失败: ${errMsg}`);
-      onAnnounce(errMsg);
-    } finally {
-      setRequantizingLevel(null);
     }
   };
 
@@ -714,6 +715,8 @@ export function ChordSheetView({
     chordBlocks,
     jianpuNotes,
     jianpuText,
+    instrumentalJianpuNotes,
+    instrumentalJianpuText,
     syllables,
     existingBarlines,
     isActive,
@@ -724,6 +727,8 @@ export function ChordSheetView({
     chordBlocks: MeasureChordBlock[];
     jianpuNotes: JianpuNoteResponse[];
     jianpuText: string | null;
+    instrumentalJianpuNotes: JianpuNoteResponse[];
+    instrumentalJianpuText: string | null;
     syllables: TimedSyllable[];
     existingBarlines?: BarlineResponse[];
     isActive: boolean;
@@ -738,16 +743,25 @@ export function ChordSheetView({
       sheet.time_signature,
       existingBarlines,
     );
-    const hasLineJianpu =
+    const hasLineVocalJianpu =
       showJianpu && (jianpuNotes.length > 0 || Boolean(jianpuText));
+    const hasLineInstJianpu =
+      showInstrumentalJianpu &&
+      (instrumentalJianpuNotes.length > 0 || Boolean(instrumentalJianpuText));
     const showChordLane =
       showChords && (chordBlocks.length > 0 || forceShowGrid);
-    const showJianpuLane =
+    const showVocalLane =
       showJianpu &&
       (jianpuNotes.length > 0 ||
         Boolean(jianpuText) ||
         (forceShowGrid && sheet.has_jianpu));
-    const showTimelineLanes = showChordLane || showJianpuLane;
+    const showInstLane =
+      showInstrumentalJianpu &&
+      (instrumentalJianpuNotes.length > 0 ||
+        Boolean(instrumentalJianpuText) ||
+        (forceShowGrid && Boolean(sheet.has_instrumental_jianpu)));
+    const bothJianpuLanesActive = showVocalLane && showInstLane;
+    const showTimelineLanes = showChordLane || showVocalLane || showInstLane;
 
     const { placed: placedSyllables, overflowed: syllablesOverflowed } =
       showLyrics && syllables.length > 0
@@ -758,6 +772,84 @@ export function ChordSheetView({
             laneWidthPx,
           )
         : { placed: [], overflowed: false };
+
+    const renderJianpuTrack = (
+      variant: "vocal" | "instrumental",
+      notes: JianpuNoteResponse[],
+      fallbackText: string | null,
+    ) => {
+      const isInst = variant === "instrumental";
+      const laneHeightClass = bothJianpuLanesActive ? "h-[52px]" : "h-11";
+      const topClass = bothJianpuLanesActive
+        ? "top-4 bottom-0.5"
+        : "top-0.5 bottom-0.5";
+      const trackTag = bothJianpuLanesActive ? (
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute left-1 top-0.5 z-20 rounded-sm border px-1 py-[1px] text-[9px] font-semibold leading-none ${
+            isInst
+              ? "border-[#B37422]/30 bg-[#FDF4E6]/95 text-[#B37422]"
+              : "border-patina/30 bg-patina-tint/95 text-patina"
+          }`}
+        >
+          {isInst ? "伴奏" : "人声"}
+        </span>
+      ) : null;
+
+      if (notes.length > 0) {
+        return (
+          <div
+            className={`relative z-[5] ${laneHeightClass} w-full border-y border-stone/35 bg-paper/35`}
+          >
+            {trackTag}
+            {notes.map((note, idx) => {
+              const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
+              const nWidth = ((note.end_sec - note.start_sec) / rowSpan) * 100;
+              const isCur =
+                isActive &&
+                currentTime >= note.start_sec &&
+                currentTime < note.end_sec;
+              const isPast = isActive && currentTime >= note.end_sec;
+              return (
+                <JianpuNoteRibbon
+                  key={`${variant}-jp-${idx}-${note.start_sec}`}
+                  note={note}
+                  leftPct={nLeft}
+                  widthPct={nWidth}
+                  isCurrent={isCur}
+                  isPast={isPast}
+                  onSeek={onSeek}
+                  variant={variant}
+                  topClass={topClass}
+                />
+              );
+            })}
+          </div>
+        );
+      }
+
+      if (fallbackText) {
+        return (
+          <div className="relative z-[5]">
+            <JianpuRow
+              text={fallbackText}
+              variant={variant}
+              trackLabel={
+                bothJianpuLanesActive ? (isInst ? "伴奏" : "人声") : undefined
+              }
+            />
+          </div>
+        );
+      }
+
+      return (
+        <div
+          className={`relative z-[5] ${laneHeightClass} w-full border-y border-stone/35 bg-paper/25`}
+        >
+          {trackTag}
+        </div>
+      );
+    };
 
     return (
       <div
@@ -893,39 +985,15 @@ export function ChordSheetView({
               </div>
             )}
 
-            {/* Proportional Jianpu Note Duration Lane */}
-            {showJianpuLane &&
-              (jianpuNotes.length > 0 ? (
-                <div className="relative z-[5] h-11 w-full border-y border-stone/35 bg-paper/35">
-                  {jianpuNotes.map((note, idx) => {
-                    const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
-                    const nWidth =
-                      ((note.end_sec - note.start_sec) / rowSpan) * 100;
-                    const isCur =
-                      isActive &&
-                      currentTime >= note.start_sec &&
-                      currentTime < note.end_sec;
-                    const isPast = isActive && currentTime >= note.end_sec;
-                    return (
-                      <JianpuNoteRibbon
-                        key={`jp-${idx}-${note.start_sec}`}
-                        note={note}
-                        leftPct={nLeft}
-                        widthPct={nWidth}
-                        isCurrent={isCur}
-                        isPast={isPast}
-                        onSeek={onSeek}
-                      />
-                    );
-                  })}
-                </div>
-              ) : jianpuText ? (
-                <div className="relative z-[5]">
-                  <JianpuRow text={jianpuText} />
-                </div>
-              ) : (
-                <div className="relative z-[5] h-11 w-full border-y border-stone/35 bg-paper/25" />
-              ))}
+            {/* Proportional Vocal & Instrumental Jianpu Lanes */}
+            {showVocalLane &&
+              renderJianpuTrack("vocal", jianpuNotes, jianpuText)}
+            {showInstLane &&
+              renderJianpuTrack(
+                "instrumental",
+                instrumentalJianpuNotes,
+                instrumentalJianpuText,
+              )}
           </div>
         )}
 
@@ -989,7 +1057,8 @@ export function ChordSheetView({
 
         {!showTimelineLanes &&
           (!showLyrics || placedSyllables.length === 0) &&
-          !hasLineJianpu && (
+          !hasLineVocalJianpu &&
+          !hasLineInstJianpu && (
             <p className="text-xs italic text-muted/75">
               {forceShowGrid ? "（空小节）" : "已隐藏当前图层。"}
             </p>
@@ -1005,8 +1074,12 @@ export function ChordSheetView({
     const lineSpan = Math.max(0.01, line.end_sec - line.start_sec);
     const hasTimedSpan = isAudioSong && line.end_sec > line.start_sec + 0.05;
     const timedJianpu = line.jianpu_notes ?? [];
-    const hasLineJianpu =
+    const timedInstJianpu = line.instrumental_jianpu_notes ?? [];
+    const hasLineVocalJianpu =
       showJianpu && (timedJianpu.length > 0 || Boolean(line.jianpu_text));
+    const hasLineInstJianpu =
+      showInstrumentalJianpu &&
+      (timedInstJianpu.length > 0 || Boolean(line.instrumental_jianpu_text));
 
     // Continuous proportional timeline lanes for audio-backed songs
     if (hasTimedSpan) {
@@ -1044,6 +1117,8 @@ export function ChordSheetView({
         chordBlocks,
         jianpuNotes: timedJianpu,
         jianpuText: line.jianpu_text,
+        instrumentalJianpuNotes: timedInstJianpu,
+        instrumentalJianpuText: line.instrumental_jianpu_text ?? null,
         syllables,
         existingBarlines: line.barlines,
         isActive: isLineActive,
@@ -1071,15 +1146,29 @@ export function ChordSheetView({
               ))}
             </div>
           )}
-          {hasLineJianpu && line.jianpu_text && (
-            <JianpuRow text={line.jianpu_text} />
+          {hasLineVocalJianpu && line.jianpu_text && (
+            <JianpuRow
+              text={line.jianpu_text}
+              variant="vocal"
+              trackLabel={hasLineInstJianpu ? "人声" : undefined}
+            />
+          )}
+          {hasLineInstJianpu && line.instrumental_jianpu_text && (
+            <JianpuRow
+              text={line.instrumental_jianpu_text}
+              variant="instrumental"
+              trackLabel={hasLineVocalJianpu ? "伴奏" : undefined}
+            />
           )}
         </div>
       );
     }
 
-    // Lyric line with Jianpu enabled -> clean 3-tier stack (Chords / Jianpu / Lyrics)
-    if (hasLineJianpu && line.jianpu_text) {
+    // Lyric line with Jianpu enabled -> clean multi-tier stack (Chords / Vocal & Inst Jianpu / Lyrics)
+    if (
+      (hasLineVocalJianpu && line.jianpu_text) ||
+      (hasLineInstJianpu && line.instrumental_jianpu_text)
+    ) {
       const orderedChords = [...line.chords].sort(
         (a, b) => a.char_index - b.char_index,
       );
@@ -1092,7 +1181,20 @@ export function ChordSheetView({
               )}
             </div>
           )}
-          <JianpuRow text={line.jianpu_text} />
+          {hasLineVocalJianpu && line.jianpu_text && (
+            <JianpuRow
+              text={line.jianpu_text}
+              variant="vocal"
+              trackLabel={hasLineInstJianpu ? "人声" : undefined}
+            />
+          )}
+          {hasLineInstJianpu && line.instrumental_jianpu_text && (
+            <JianpuRow
+              text={line.instrumental_jianpu_text}
+              variant="instrumental"
+              trackLabel={hasLineVocalJianpu ? "伴奏" : undefined}
+            />
+          )}
           {showLyrics && line.text && (
             <p className="text-[15px] leading-relaxed text-ink tracking-wide">
               {line.text}
@@ -1206,70 +1308,35 @@ export function ChordSheetView({
             和弦
           </button>
 
-          {/* Jianpu toggle (hover popover + click to extract when missing on audio songs) */}
+          {/* Vocal Jianpu toggle (patina #2F6E62; hover popover + click to extract when missing) */}
           {(() => {
-            const isExtractRunning =
+            const isExtractRunning = Boolean(
               extractJob &&
-              (extractJob.status === "queued" || extractJob.status === "running");
+                (extractJob.status === "queued" ||
+                  extractJob.status === "running"),
+            );
+            const isVocalExtractRunning = Boolean(
+              isExtractRunning &&
+                extractJob?.job_type === "extract_vocals_and_melody",
+            );
             const canExtractInline =
               isAudioSong && !sheet.has_jianpu && Boolean(onTriggerExtractVocals);
 
             if (!canExtractInline) {
               return (
-                <div className="inline-flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-pressed={showJianpu}
-                    disabled={!sheet.has_jianpu}
-                    onClick={() => setShowJianpu((v) => !v)}
-                    className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
-                      showJianpu && sheet.has_jianpu
-                        ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
-                        : "border-stone bg-paper text-muted hover:text-ink"
-                    }`}
-                  >
-                    简谱
-                  </button>
-                  {isAudioSong && sheet.has_jianpu && (
-                    <div
-                      role="group"
-                      aria-label="简谱细节模式"
-                      className="inline-flex items-center rounded-full border border-stone bg-paper p-0.5 text-[11px]"
-                    >
-                      <button
-                        type="button"
-                        disabled={Boolean(requantizingLevel)}
-                        aria-pressed={currentDetailLevel === "clean"}
-                        onClick={() => void handleRequantize("clean")}
-                        className={`rounded-full px-2 py-0.5 font-medium transition-colors ${
-                          currentDetailLevel === "clean"
-                            ? "bg-patina text-white"
-                            : "text-muted hover:text-ink"
-                        }`}
-                      >
-                        {requantizingLevel === "clean" ? "…" : "精简"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={Boolean(requantizingLevel)}
-                        aria-pressed={currentDetailLevel === "detailed"}
-                        onClick={() => void handleRequantize("detailed")}
-                        className={`rounded-full px-2 py-0.5 font-medium transition-colors ${
-                          currentDetailLevel === "detailed"
-                            ? "bg-patina text-white"
-                            : "text-muted hover:text-ink"
-                        }`}
-                      >
-                        {requantizingLevel === "detailed" ? "重算中…" : "详细"}
-                      </button>
-                    </div>
-                  )}
-                  {detailNotice && (
-                    <span className="inline-flex items-center rounded-full bg-patina-tint px-2 py-0.5 text-[11px] font-medium text-patina tabular-nums">
-                      {detailNotice}
-                    </span>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  aria-pressed={showJianpu}
+                  disabled={!sheet.has_jianpu}
+                  onClick={() => setShowJianpu((v) => !v)}
+                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                    showJianpu && sheet.has_jianpu
+                      ? "border-patina/40 bg-patina-tint text-patina"
+                      : "border-stone bg-paper text-muted hover:text-ink"
+                  }`}
+                >
+                  人声简谱
+                </button>
               );
             }
 
@@ -1280,22 +1347,22 @@ export function ChordSheetView({
                   disabled={Boolean(extracting || isExtractRunning)}
                   onClick={() => onTriggerExtractVocals?.()}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
-                    isExtractRunning || extracting
-                      ? "border-burgundy/40 bg-burgundy-tint text-burgundy cursor-wait"
-                      : "border-dashed border-burgundy/55 bg-paper text-burgundy hover:bg-burgundy-tint"
+                    isVocalExtractRunning || extracting
+                      ? "border-patina/40 bg-patina-tint text-patina cursor-wait"
+                      : "border-dashed border-patina/55 bg-paper text-patina hover:bg-patina-tint"
                   }`}
                 >
-                  {isExtractRunning || extracting ? (
+                  {isVocalExtractRunning || extracting ? (
                     <>
                       <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                       <span className="tabular-nums">
-                        简谱 {isExtractRunning ? `${extractJob.progress}%` : "…"}
+                        人声简谱 {isVocalExtractRunning && extractJob ? `${extractJob.progress}%` : "…"}
                       </span>
                     </>
                   ) : (
                     <>
                       <Sparkles className="h-3 w-3" aria-hidden="true" />
-                      <span>简谱 · 提取</span>
+                      <span>人声简谱 · 提取</span>
                     </>
                   )}
                 </button>
@@ -1305,9 +1372,9 @@ export function ChordSheetView({
                   className="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full z-30 pt-2 w-64"
                 >
                   <div className="rounded-xl border border-stone bg-surface p-3 shadow-lg">
-                  {isExtractRunning ? (
+                  {isExtractRunning && extractJob ? (
                     <div className="space-y-2">
-                      <p className="text-xs font-semibold text-burgundy">
+                      <p className="text-xs font-semibold text-patina">
                         正在提取人声与简谱…
                       </p>
                       <p className="text-[11px] text-muted">
@@ -1315,7 +1382,7 @@ export function ChordSheetView({
                       </p>
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
                         <div
-                          className="h-full bg-burgundy transition-all duration-300"
+                          className="h-full bg-patina transition-all duration-300"
                           style={{ width: `${extractJob.progress}%` }}
                         />
                       </div>
@@ -1323,7 +1390,7 @@ export function ChordSheetView({
                   ) : (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold text-ink">
-                        尚未提取主旋律简谱
+                        尚未提取人声简谱
                       </p>
                       <p className="text-[11px] leading-relaxed text-muted">
                         极速入库仅生成和弦与歌词。点击立即在后台分离人声并提取首调简谱，同时解锁「纯伴奏 / 纯人声」音轨。
@@ -1332,13 +1399,122 @@ export function ChordSheetView({
                         type="button"
                         disabled={extracting}
                         onClick={() => onTriggerExtractVocals?.()}
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-burgundy px-2.5 py-1.5 text-xs font-medium text-white hover:bg-burgundy-hover disabled:opacity-50 transition-colors"
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-patina px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
                       >
                         <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                         {extracting ? "提交中…" : "提取人声与简谱"}
                       </button>
                     </div>
                   )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Sibling Instrumental Jianpu toggle (warm amber #B37422) */}
+          {(() => {
+            const hasInst = Boolean(sheet.has_instrumental_jianpu);
+            const isExtractRunning = Boolean(
+              extractJob &&
+                (extractJob.status === "queued" ||
+                  extractJob.status === "running"),
+            );
+            const isInstExtractRunning = Boolean(
+              isExtractRunning &&
+                (extractJob?.job_type === "extract_instrumental_melody" ||
+                  extractJob?.job_type === "extract_vocals_and_melody"),
+            );
+            const canExtractInstInline =
+              isAudioSong && !hasInst && Boolean(onTriggerExtractInstrumental);
+
+            if (!canExtractInstInline) {
+              return (
+                <button
+                  type="button"
+                  aria-pressed={showInstrumentalJianpu}
+                  disabled={!hasInst}
+                  onClick={() => setShowInstrumentalJianpu((v) => !v)}
+                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                    showInstrumentalJianpu && hasInst
+                      ? "border-[#B37422]/45 bg-[#FDF4E6] text-[#B37422]"
+                      : "border-stone bg-paper text-muted hover:text-ink"
+                  }`}
+                >
+                  伴奏简谱
+                </button>
+              );
+            }
+
+            return (
+              <div className="relative group">
+                <button
+                  type="button"
+                  disabled={Boolean(extractingInstrumental || isExtractRunning)}
+                  onClick={() => onTriggerExtractInstrumental?.()}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                    isInstExtractRunning || extractingInstrumental
+                      ? "border-[#B37422]/45 bg-[#FDF4E6] text-[#B37422] cursor-wait"
+                      : "border-dashed border-[#B37422]/60 bg-paper text-[#B37422] hover:bg-[#FDF4E6]"
+                  }`}
+                >
+                  {isInstExtractRunning || extractingInstrumental ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span className="tabular-nums">
+                        伴奏简谱{" "}
+                        {isInstExtractRunning && extractJob
+                          ? `${extractJob.progress}%`
+                          : "…"}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3 w-3" aria-hidden="true" />
+                      <span>伴奏简谱 · 提取</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Hover / focus floating popover */}
+                <div
+                  className="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full z-30 pt-2 w-64"
+                >
+                  <div className="rounded-xl border border-stone bg-surface p-3 shadow-lg">
+                    {isExtractRunning && extractJob ? (
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold text-[#B37422]">
+                          正在提取伴奏主旋律简谱…
+                        </p>
+                        <p className="text-[11px] text-muted">
+                          {formatJobStageLabel(extractJob.stage)}
+                        </p>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
+                          <div
+                            className="h-full bg-[#B37422] transition-all duration-300"
+                            style={{ width: `${extractJob.progress}%` }}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold text-ink">
+                          尚未提取伴奏主旋律简谱
+                        </p>
+                        <p className="text-[11px] leading-relaxed text-muted">
+                          使用 Basic Pitch 识别钢琴 / 吉他 / 前奏间奏复调织体并提取最高声部（Skyline）首调简谱。
+                        </p>
+                        <button
+                          type="button"
+                          disabled={extractingInstrumental}
+                          onClick={() => onTriggerExtractInstrumental?.()}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#B37422] px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          {extractingInstrumental ? "提交中…" : "提取伴奏简谱"}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1552,12 +1728,13 @@ export function ChordSheetView({
                 {sheet.play_key ? ` · ${sheet.play_key} 指法` : ""}
               </span>
             )}
-            {sheet.has_jianpu && sheet.jianpu_key_header && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-patina/30 bg-patina-tint px-2.5 py-0.5 font-mono font-semibold text-patina">
-                <Sparkles className="h-3 w-3" aria-hidden="true" />
-                首调简谱 {sheet.jianpu_key_header}
-              </span>
-            )}
+            {(sheet.has_jianpu || sheet.has_instrumental_jianpu) &&
+              sheet.jianpu_key_header && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-patina/30 bg-patina-tint px-2.5 py-0.5 font-mono font-semibold text-patina">
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  首调简谱 {sheet.jianpu_key_header}
+                </span>
+              )}
             {sheet.tempo_bpm != null && sheet.tempo_bpm > 0 && (
               <span className="inline-flex items-center gap-1 rounded-full bg-panel px-2.5 py-0.5 font-mono font-semibold text-ink tabular-nums">
                 ♩={Math.round(sheet.tempo_bpm)} · {sheet.time_signature || "4/4"}
@@ -1669,6 +1846,8 @@ export function ChordSheetView({
                         chordBlocks: row.chords,
                         jianpuNotes: row.jianpuNotes,
                         jianpuText: null,
+                        instrumentalJianpuNotes: row.instrumentalJianpuNotes,
+                        instrumentalJianpuText: null,
                         syllables: row.syllables,
                         isActive,
                         forceShowGrid: true,

@@ -145,7 +145,9 @@ export function formatJobStageLabel(stage: string): string {
     persist_assets: "保存曲谱资产",
     separate_vocals: "MDX 人声分离",
     track_vocal_pitch: "CREPE 追踪人声音高",
-    quantize_melody: "量化生成简谱",
+    quantize_melody: "量化生成人声简谱",
+    transcribe_instrumental: "Basic Pitch 扒取伴奏主旋律",
+    quantize_instrumental: "量化伴奏简谱",
   };
   return labels[stage] ?? stage;
 }

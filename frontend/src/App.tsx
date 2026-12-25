@@ -8,6 +8,7 @@ import {
   listJobs,
   listSongs,
   resolveApiError,
+  triggerExtractInstrumental,
   triggerExtractVocals,
 } from "./api/client";
 import type {
@@ -66,6 +67,9 @@ export function App() {
     Record<string, JobResponse>
   >({});
   const [extractingSongId, setExtractingSongId] = useState<string | null>(null);
+  const [extractingInstSongId, setExtractingInstSongId] = useState<
+    string | null
+  >(null);
 
   // Screen-reader live announcement
   const [announcement, setAnnouncement] = useState("");
@@ -152,8 +156,17 @@ export function App() {
           if (finishedSelectedJob?.status === "completed") {
             announce(
               finishedSelectedJob.job_type === "extract_vocals_and_melody"
-                ? "人声分离与简谱提取已完成"
-                : `《${detail.title}》分析完成`,
+                ? "人声分离与双轨简谱提取已完成"
+                : finishedSelectedJob.job_type === "extract_instrumental_melody"
+                  ? "伴奏主旋律简谱提取已完成"
+                  : `《${detail.title}》分析完成`,
+            );
+          } else if (
+            finishedSelectedJob?.status === "failed" &&
+            detail.status === "ready"
+          ) {
+            announce(
+              `后台提取失败: ${finishedSelectedJob.error || "请检查模型或音频"}`,
             );
           }
         } catch {
@@ -295,6 +308,20 @@ export function App() {
       setSheetError(resolveApiError(err));
     } finally {
       setExtractingSongId(null);
+    }
+  }, [songDetail, announce]);
+
+  const handleTriggerExtractInstrumental = useCallback(async () => {
+    if (!songDetail) return;
+    setExtractingInstSongId(songDetail.id);
+    try {
+      const job = await triggerExtractInstrumental(songDetail.id);
+      setActiveJobsBySongId((prev) => ({ ...prev, [songDetail.id]: job }));
+      announce("已提交伴奏主旋律简谱提取任务");
+    } catch (err) {
+      setSheetError(resolveApiError(err));
+    } finally {
+      setExtractingInstSongId(null);
     }
   }, [songDetail, announce]);
 
@@ -495,6 +522,8 @@ export function App() {
               extractJob={currentSongJob}
               extracting={extractingSongId === songDetail.id}
               onTriggerExtractVocals={handleTriggerExtractVocals}
+              extractingInstrumental={extractingInstSongId === songDetail.id}
+              onTriggerExtractInstrumental={handleTriggerExtractInstrumental}
             />
           )}
         </main>

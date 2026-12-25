@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     models_dir: Path = Path("../models")
     crepe_model_path: Path | None = None
     vocal_sep_model_path: Path | None = None
+    basic_pitch_model_path: Path | None = None
     openvino_device: str = "GPU"
     onnx_intra_threads: int = Field(default=4, gt=0)
     worker_poll_interval: float = Field(default=1.0, gt=0.0)
@@ -65,6 +66,15 @@ class Settings(BaseSettings):
             self.vocal_sep_model_path
             if self.vocal_sep_model_path is not None
             else (self.models_dir / "Kim_Vocal_2.onnx")
+        )
+
+    @property
+    def resolved_basic_pitch_model_path(self) -> Path:
+        """Resolved Basic Pitch ONNX model path, defaulting to `<models_dir>/basic_pitch_nmp.onnx`."""
+        return (
+            self.basic_pitch_model_path
+            if self.basic_pitch_model_path is not None
+            else (self.models_dir / "basic_pitch_nmp.onnx")
         )
 
     def ensure_dirs(self) -> None:

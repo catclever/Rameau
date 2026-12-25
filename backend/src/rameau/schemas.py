@@ -378,6 +378,8 @@ class SheetLineResponse(BaseModel):
     chords: list[InlineChordResponse] = Field(default_factory=list)
     jianpu_text: str | None = None
     jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
+    instrumental_jianpu_text: str | None = None
+    instrumental_jianpu_notes: list[JianpuNoteResponse] = Field(default_factory=list)
     barlines: list[BarlineResponse] = Field(default_factory=list)
 
 
@@ -398,6 +400,8 @@ class AlignedChordSheetResponse(BaseModel):
     has_lyrics: bool = False
     jianpu_key_header: str | None = None
     has_jianpu: bool = False
+    has_instrumental_jianpu: bool = False
+    instrumental_note_count: int = 0
     tempo_bpm: float | None = None
     time_signature: str | None = None
     beat_offset_sec: float | None = None

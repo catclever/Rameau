@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -446,6 +446,43 @@ def _guess_audio_media_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def _to_jianpu_note_responses(notes: Sequence[Any]) -> list[JianpuNoteResponse]:
+    return [
+        JianpuNoteResponse(
+            start_sec=note.start_sec,
+            end_sec=note.end_sec,
+            midi=note.midi,
+            degree=note.degree,
+            octave_shift=note.octave_shift,
+            beats=note.beats,
+            text_token=note.text_token,
+        )
+        for note in notes
+    ]
+
+
+def _parse_note_events(raw_notes: Any) -> list[NoteEvent]:
+    parsed: list[NoteEvent] = []
+    for item in raw_notes or []:
+        midi_val = int(item["midi"])
+        parsed.append(
+            NoteEvent(
+                start_sec=float(item["start_sec"]),
+                end_sec=float(item["end_sec"]),
+                midi=midi_val,
+                raw_midi=float(item.get("raw_midi", midi_val)),
+                confidence=float(item.get("confidence", 1.0)),
+                beats=float(item["beats"]) if item.get("beats") is not None else None,
+                start_beat=(
+                    float(item["start_beat"])
+                    if item.get("start_beat") is not None
+                    else None
+                ),
+            )
+        )
+    return parsed
+
+
 def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
     """Convert an AlignedChordSheet dataclass into its Pydantic response model."""
     key_sig = (
@@ -494,18 +531,11 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
                     for ic in line.chords
                 ],
                 jianpu_text=line.jianpu_text,
-                jianpu_notes=[
-                    JianpuNoteResponse(
-                        start_sec=note.start_sec,
-                        end_sec=note.end_sec,
-                        midi=note.midi,
-                        degree=note.degree,
-                        octave_shift=note.octave_shift,
-                        beats=note.beats,
-                        text_token=note.text_token,
-                    )
-                    for note in line.jianpu_notes
-                ],
+                jianpu_notes=_to_jianpu_note_responses(line.jianpu_notes),
+                instrumental_jianpu_text=line.instrumental_jianpu_text,
+                instrumental_jianpu_notes=_to_jianpu_note_responses(
+                    line.instrumental_jianpu_notes
+                ),
                 barlines=[
                     BarlineResponse(
                         time_sec=bar.time_sec,
@@ -519,6 +549,8 @@ def _sheet_to_response(sheet: AlignedChordSheet) -> AlignedChordSheetResponse:
         has_lyrics=sheet.has_lyrics,
         jianpu_key_header=sheet.jianpu_key_header,
         has_jianpu=sheet.has_jianpu,
+        has_instrumental_jianpu=sheet.has_instrumental_jianpu,
+        instrumental_note_count=sheet.instrumental_note_count,
         tempo_bpm=sheet.tempo_bpm,
         time_signature=sheet.time_signature,
         beat_offset_sec=sheet.beat_offset_sec,
@@ -1054,6 +1086,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job_type="extract_vocals_and_melody",
             song_id=song_id,
             payload={"audio_path": str(audio_path)},
+        )
+        return JobResponse(**job)
+
+    @api.post(
+        "/songs/{song_id}/extract-instrumental",
+        response_model=JobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["songs"],
+    )
+    def trigger_extract_instrumental(song_id: str) -> JobResponse:
+        song = get_song_detail(cfg.db_path, song_id)
+        if song is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Song '{song_id}' not found.",
+            )
+
+        if song.get("source_type") != "audio":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Instrumental extraction is only supported for audio songs (got '{song.get('source_type')}').",
+            )
+
+        inst_stem_path = _resolve_existing_asset_path(cfg, song_id, "stem_instrumental")
+        audio_path = _resolve_song_audio_path(cfg, song)
+        if inst_stem_path is None and audio_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Local audio is not available for song '{song_id}'.",
+            )
+
+        if not cfg.resolved_basic_pitch_model_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Basic Pitch ONNX model not found at "
+                    f"'{cfg.resolved_basic_pitch_model_path}'."
+                ),
+            )
+
+        existing_inst = find_active_song_job(
+            cfg.db_path, song_id, "extract_instrumental_melody"
+        )
+        if existing_inst is not None:
+            return JobResponse(**existing_inst)
+
+        existing_vocals = find_active_song_job(
+            cfg.db_path, song_id, "extract_vocals_and_melody"
+        )
+        if existing_vocals is not None:
+            return JobResponse(**existing_vocals)
+
+        job_payload: dict[str, Any] = {}
+        if audio_path is not None:
+            job_payload["audio_path"] = str(audio_path)
+        job = enqueue_job(
+            cfg.db_path,
+            job_type="extract_instrumental_melody",
+            song_id=song_id,
+            payload=job_payload,
         )
         return JobResponse(**job)
 
@@ -1595,34 +1687,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         time_signature = str(melody_payload["time_signature"])
                     if melody_payload.get("detail_level") in {"clean", "detailed"}:
                         jianpu_detail_level = str(melody_payload["detail_level"])
-                    parsed_notes: list[NoteEvent] = []
-                    for item in melody_payload.get("notes") or []:
-                        midi_val = int(item["midi"])
-                        parsed_notes.append(
-                            NoteEvent(
-                                start_sec=float(item["start_sec"]),
-                                end_sec=float(item["end_sec"]),
-                                midi=midi_val,
-                                raw_midi=float(item.get("raw_midi", midi_val)),
-                                confidence=float(item.get("confidence", 1.0)),
-                                beats=(
-                                    float(item["beats"])
-                                    if item.get("beats") is not None
-                                    else None
-                                ),
-                                start_beat=(
-                                    float(item["start_beat"])
-                                    if item.get("start_beat") is not None
-                                    else None
-                                ),
-                            )
-                        )
+                    parsed_notes = _parse_note_events(melody_payload.get("notes"))
                     if parsed_notes:
                         melody_notes = parsed_notes
                         if jianpu_detail_level is None:
                             jianpu_detail_level = "clean"
                 except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                     melody_notes = None
+
+        instrumental_melody_notes: list[NoteEvent] | None = None
+        inst_notes_path = _resolve_existing_asset_path(
+            cfg, song_id, "instrumental_notes_json"
+        )
+        if inst_notes_path is not None:
+            try:
+                inst_payload = json.loads(inst_notes_path.read_text(encoding="utf-8"))
+                if tempo_bpm is None and inst_payload.get("tempo_bpm") is not None:
+                    tempo_bpm = float(inst_payload["tempo_bpm"])
+                if beat_offset_sec is None and inst_payload.get("beat_offset_sec") is not None:
+                    beat_offset_sec = float(inst_payload["beat_offset_sec"])
+                if time_signature is None and inst_payload.get("time_signature"):
+                    time_signature = str(inst_payload["time_signature"])
+                parsed_inst = _parse_note_events(inst_payload.get("skyline_notes"))
+                if parsed_inst:
+                    instrumental_melody_notes = parsed_inst
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                instrumental_melody_notes = None
 
         effective_lyric_offset = 0.0
         if lyric_offset_sec is not None:
@@ -1669,6 +1759,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             duration_sec=float(raw_duration) if raw_duration is not None else None,
             line_start_snap_sec=line_start_snap_sec,
             melody_notes=melody_notes,
+            instrumental_melody_notes=instrumental_melody_notes,
             tempo_bpm=tempo_bpm,
             beat_offset_sec=beat_offset_sec,
             time_signature=time_signature or "4/4",

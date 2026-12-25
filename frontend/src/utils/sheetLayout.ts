@@ -64,6 +64,7 @@ export interface MeasureRow {
   labels: { text: string; kind: "lyric" | "instrumental" }[];
   chords: MeasureChordBlock[];
   jianpuNotes: JianpuNoteResponse[];
+  instrumentalJianpuNotes: JianpuNoteResponse[];
   syllables: TimedSyllable[];
 }
 
@@ -522,6 +523,55 @@ export function computeMeasureGrid(
   return { bands, barlines, beatTicks };
 }
 
+function collectDedupedJianpuNotes(
+  lines: SheetLineResponse[],
+  pick: (line: SheetLineResponse) => JianpuNoteResponse[] | undefined,
+): JianpuNoteResponse[] {
+  const rawNotes: JianpuNoteResponse[] = [];
+  for (const line of lines) {
+    for (const note of pick(line) ?? []) {
+      rawNotes.push(note);
+    }
+  }
+  rawNotes.sort((a, b) => a.start_sec - b.start_sec);
+  const deduped: JianpuNoteResponse[] = [];
+  for (const note of rawNotes) {
+    const prev = deduped[deduped.length - 1];
+    if (
+      prev &&
+      Math.abs(note.start_sec - prev.start_sec) < 0.02 &&
+      note.midi === prev.midi
+    ) {
+      continue;
+    }
+    deduped.push(note);
+  }
+  return deduped;
+}
+
+function sliceJianpuNotesForRow(
+  notes: JianpuNoteResponse[],
+  rowStartSec: number,
+  rowEndSec: number,
+): JianpuNoteResponse[] {
+  const rowNotes: JianpuNoteResponse[] = [];
+  for (const note of notes) {
+    if (note.start_sec >= rowStartSec - 0.02 && note.start_sec < rowEndSec - 0.02) {
+      const clampedStart = Math.max(rowStartSec, note.start_sec);
+      const clampedEnd = Math.min(
+        rowEndSec,
+        Math.max(clampedStart + 0.04, note.end_sec),
+      );
+      rowNotes.push({
+        ...note,
+        start_sec: clampedStart,
+        end_sec: clampedEnd,
+      });
+    }
+  }
+  return rowNotes;
+}
+
 /**
  * Build uniform equal-duration measure rows (`barsPerRow` measures per row)
  * so playhead velocity is 100% constant and barlines align vertically across the song.
@@ -569,26 +619,15 @@ export function buildMeasureLockedRows(
     dedupChords.push(ic);
   }
 
-  // 2. Collect & deduplicate Jianpu notes
-  const rawNotes: JianpuNoteResponse[] = [];
-  for (const line of sheet.lines) {
-    for (const note of line.jianpu_notes ?? []) {
-      rawNotes.push(note);
-    }
-  }
-  rawNotes.sort((a, b) => a.start_sec - b.start_sec);
-  const dedupNotes: JianpuNoteResponse[] = [];
-  for (const note of rawNotes) {
-    const prev = dedupNotes[dedupNotes.length - 1];
-    if (
-      prev &&
-      Math.abs(note.start_sec - prev.start_sec) < 0.02 &&
-      note.midi === prev.midi
-    ) {
-      continue;
-    }
-    dedupNotes.push(note);
-  }
+  // 2. Collect & deduplicate vocal + instrumental Jianpu notes
+  const dedupNotes = collectDedupedJianpuNotes(
+    sheet.lines,
+    (line) => line.jianpu_notes,
+  );
+  const dedupInstNotes = collectDedupedJianpuNotes(
+    sheet.lines,
+    (line) => line.instrumental_jianpu_notes,
+  );
 
   // 3. Resolve all lyric syllables with note-snapped timestamps
   const allSyllables: TimedSyllable[] = [];
@@ -613,6 +652,7 @@ export function buildMeasureLockedRows(
   const chordNoteStarts: number[] = [];
   if (dedupChords.length > 0) chordNoteStarts.push(dedupChords[0].timestamp_sec);
   if (dedupNotes.length > 0) chordNoteStarts.push(dedupNotes[0].start_sec);
+  if (dedupInstNotes.length > 0) chordNoteStarts.push(dedupInstNotes[0].start_sec);
   const earliestEventSec =
     chordNoteStarts.length > 0 ? Math.min(...chordNoteStarts) : phase;
   const pickupAnchor = Math.min(phase, rawBeatOffset);
@@ -622,6 +662,7 @@ export function buildMeasureLockedRows(
   const lastContentSec = Math.max(
     ...sheet.lines.map((l) => l.end_sec),
     dedupNotes.length > 0 ? dedupNotes[dedupNotes.length - 1].end_sec : 0,
+    dedupInstNotes.length > 0 ? dedupInstNotes[dedupInstNotes.length - 1].end_sec : 0,
     dedupChords.length > 0 ? dedupChords[dedupChords.length - 1].timestamp_sec + barSec : 0,
   );
   const lastBarK = Math.max(
@@ -663,21 +704,12 @@ export function buildMeasureLockedRows(
       });
     }
 
-    const rowNotes: JianpuNoteResponse[] = [];
-    for (const note of dedupNotes) {
-      if (note.start_sec >= rowStartSec - 0.02 && note.start_sec < rowEndSec - 0.02) {
-        const clampedStart = Math.max(rowStartSec, note.start_sec);
-        const clampedEnd = Math.min(
-          rowEndSec,
-          Math.max(clampedStart + 0.04, note.end_sec),
-        );
-        rowNotes.push({
-          ...note,
-          start_sec: clampedStart,
-          end_sec: clampedEnd,
-        });
-      }
-    }
+    const rowNotes = sliceJianpuNotesForRow(dedupNotes, rowStartSec, rowEndSec);
+    const rowInstrumentalNotes = sliceJianpuNotesForRow(
+      dedupInstNotes,
+      rowStartSec,
+      rowEndSec,
+    );
 
     const rowSyllables = allSyllables.filter(
       (s) => s.startSec >= rowStartSec - 0.02 && s.startSec < rowEndSec - 0.02,
@@ -708,6 +740,7 @@ export function buildMeasureLockedRows(
       labels: rowLabels,
       chords: rowChords,
       jianpuNotes: rowNotes,
+      instrumentalJianpuNotes: rowInstrumentalNotes,
       syllables: rowSyllables,
     });
   }

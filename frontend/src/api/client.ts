@@ -223,6 +223,13 @@ export async function triggerExtractVocals(songId: string): Promise<JobResponse>
   );
 }
 
+export async function triggerExtractInstrumental(songId: string): Promise<JobResponse> {
+  return requestJson<JobResponse>(
+    `/songs/${encodeURIComponent(songId)}/extract-instrumental`,
+    { method: "POST" },
+  );
+}
+
 export async function requantizeSong(
   songId: string,
   detailLevel: JianpuDetailLevel,
