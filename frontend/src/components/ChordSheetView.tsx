@@ -144,12 +144,19 @@ function JianpuNoteRibbon({
   const accidental = degreeMatch?.[1] ?? "";
   const digit = degreeMatch?.[2] ?? note.degree;
   const clampedWidth = Math.max(2.6, Math.min(widthPct, 100 - leftPct));
-  const loDotsTopClass =
+  // Low-octave dots sit directly beneath the digit; underline bar(s) sit BELOW the low dots.
+  const underlineBottomClass =
     rhythm.underline === 2
-      ? "-bottom-[10.5px]"
-      : rhythm.underline === 1
-        ? "-bottom-[8px]"
-        : "-bottom-[5px]";
+      ? lo >= 2
+        ? "-bottom-[13px]"
+        : lo === 1
+          ? "-bottom-[9.5px]"
+          : "-bottom-[5.5px]"
+      : lo >= 2
+        ? "-bottom-[10.5px]"
+        : lo === 1
+          ? "-bottom-[7px]"
+          : "-bottom-[3px]";
 
   return (
     <button
@@ -158,7 +165,7 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${note.degree} · ${rhythm.label} (${rhythm.fraction} · ${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
+      title={`${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
         left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
@@ -171,7 +178,7 @@ function JianpuNoteRibbon({
             : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25"
       }`}
     >
-      {/* Traditional printed Jianpu note symbol */}
+      {/* Traditional printed Jianpu note symbol: hi-dots -> digit -> lo-dots -> underline(s) */}
       <span className="inline-flex items-center shrink-0 leading-none">
         {accidental && (
           <span className="mr-[0.5px] -translate-y-[3px] text-[9px] font-semibold leading-none">
@@ -195,25 +202,12 @@ function JianpuNoteRibbon({
             </span>
           )}
           <span className="text-[12.5px] font-bold leading-none">{digit}</span>
-          {rhythm.underline === 1 && (
-            <span
-              aria-hidden="true"
-              className="absolute -bottom-[3px] left-[-1px] right-[-1px] h-[1.5px] rounded-full bg-current"
-            />
-          )}
-          {rhythm.underline === 2 && (
-            <span
-              aria-hidden="true"
-              className="absolute -bottom-[5.5px] left-[-1px] right-[-1px] flex flex-col gap-[1.5px]"
-            >
-              <span className="block h-[1.25px] w-full rounded-full bg-current" />
-              <span className="block h-[1.25px] w-full rounded-full bg-current" />
-            </span>
-          )}
           {lo > 0 && (
             <span
               aria-hidden="true"
-              className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-[1.5px] ${loDotsTopClass}`}
+              className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-[1.5px] ${
+                lo >= 2 ? "-bottom-[8px]" : "-bottom-[4.5px]"
+              }`}
             >
               {Array.from({ length: lo }).map((_, i) => (
                 <span
@@ -221,6 +215,21 @@ function JianpuNoteRibbon({
                   className="block h-[2.5px] w-[2.5px] rounded-full bg-current"
                 />
               ))}
+            </span>
+          )}
+          {rhythm.underline === 1 && (
+            <span
+              aria-hidden="true"
+              className={`absolute left-[-1px] right-[-1px] h-[1.5px] rounded-full bg-current ${underlineBottomClass}`}
+            />
+          )}
+          {rhythm.underline === 2 && (
+            <span
+              aria-hidden="true"
+              className={`absolute left-[-1px] right-[-1px] flex flex-col gap-[1.5px] ${underlineBottomClass}`}
+            >
+              <span className="block h-[1.25px] w-full rounded-full bg-current" />
+              <span className="block h-[1.25px] w-full rounded-full bg-current" />
             </span>
           )}
         </span>
@@ -234,22 +243,15 @@ function JianpuNoteRibbon({
         )}
       </span>
 
-      {/* Spaced extension dashes along sustained notes */}
+      {/* Extension dashes: 1 dash = 1 beat */}
       {rhythm.dashes > 0 && (
         <span
           aria-hidden="true"
-          className="ml-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[11px] font-semibold leading-none opacity-60"
+          className="ml-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[11px] font-semibold leading-none opacity-70"
         >
           {Array.from({ length: rhythm.dashes }).map((_, i) => (
             <span key={i}>-</span>
           ))}
-        </span>
-      )}
-
-      {/* Subtle fractional duration badge on wide ribbons */}
-      {widthPct >= 10 && (
-        <span className="ml-auto shrink-0 pl-1 text-[9px] font-medium leading-none opacity-70 tabular-nums">
-          {rhythm.fraction}
         </span>
       )}
     </button>
@@ -301,6 +303,7 @@ export function ChordSheetView({
   const [layoutMode, setLayoutMode] = useState<SheetLayoutMode>("phrase");
   const [requantizingLevel, setRequantizingLevel] =
     useState<JianpuDetailLevel | null>(null);
+  const [detailNotice, setDetailNotice] = useState<string | null>(null);
   const [updatingLyricOffset, setUpdatingLyricOffset] = useState(false);
 
   // Export menu state
@@ -578,16 +581,23 @@ export function ChordSheetView({
   const handleRequantize = async (level: JianpuDetailLevel) => {
     if (requantizingLevel || level === currentDetailLevel) return;
     setRequantizingLevel(level);
+    setDetailNotice(null);
     try {
-      await requantizeSong(songId, level);
+      const res = await requantizeSong(songId, level);
       await onLyricsUpdated();
-      onAnnounce(
+      const msg =
         level === "clean"
-          ? "已切换至精简简谱（过滤装饰音与微碎片）"
-          : "已切换至详细简谱（保留更多唱腔细节）",
-      );
+          ? `精简模式 · ${res.note_count} 音`
+          : `详细模式 · ${res.note_count} 音`;
+      setDetailNotice(msg);
+      onAnnounce(`已切换至${msg}`);
+      window.setTimeout(() => {
+        setDetailNotice((cur) => (cur === msg ? null : cur));
+      }, 4000);
     } catch (err) {
-      onAnnounce(resolveApiError(err));
+      const errMsg = resolveApiError(err);
+      setDetailNotice(`切换失败: ${errMsg}`);
+      onAnnounce(errMsg);
     } finally {
       setRequantizingLevel(null);
     }
@@ -1250,9 +1260,14 @@ export function ChordSheetView({
                             : "text-muted hover:text-ink"
                         }`}
                       >
-                        {requantizingLevel === "detailed" ? "…" : "详细"}
+                        {requantizingLevel === "detailed" ? "重算中…" : "详细"}
                       </button>
                     </div>
+                  )}
+                  {detailNotice && (
+                    <span className="inline-flex items-center rounded-full bg-patina-tint px-2 py-0.5 text-[11px] font-medium text-patina tabular-nums">
+                      {detailNotice}
+                    </span>
                   )}
                 </div>
               );

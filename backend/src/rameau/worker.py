@@ -255,7 +255,7 @@ def _run_vocals_and_melody_pipeline(
     quantized = segment_pitch_contour(
         contour,
         audio_path=sep_res.vocals_path,
-        grid_subdivision=8,
+        grid_subdivision=16,
         detail_level=detail_level,
     )
     time_signature = "4/4"
@@ -271,6 +271,10 @@ def _run_vocals_and_melody_pipeline(
                 "end_sec": round(float(note.end_sec), 4),
                 "midi": int(note.midi),
                 "confidence": round(float(note.confidence), 4),
+                "beats": round(float(note.beats), 4) if note.beats is not None else None,
+                "start_beat": (
+                    round(float(note.start_beat), 4) if note.start_beat is not None else None
+                ),
             }
             for note in quantized.notes
         ],

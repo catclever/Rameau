@@ -125,8 +125,10 @@ def format_jianpu_note_text(degree: str, octave_shift: int, beats: float) -> str
         return f"{core} -"
     if beats >= 1.25:
         return f"{core}."
-    if beats >= 0.75:
+    if beats >= 0.875:
         return core
+    if beats >= 0.625:
+        return f"{core}_."
     if beats >= 0.375:
         return f"{core}_"
     return f"{core}="

@@ -9,7 +9,6 @@ import type {
 export type SheetLayoutMode = "phrase" | "2bars" | "4bars";
 
 export interface JianpuRhythmMeta {
-  fraction: "1/1" | "3/4" | "1/2" | "3/8" | "1/4" | "1/8" | "1/16";
   label: string;
   dashes: number;
   dotted: boolean;
@@ -80,8 +79,7 @@ export function classifyJianpuRhythm(beats: number): JianpuRhythmMeta {
   const b = Number.isFinite(beats) ? beats : 1;
   if (b >= 3.5) {
     return {
-      fraction: "1/1",
-      label: "全音符",
+      label: "四拍长音",
       dashes: 3,
       dotted: false,
       underline: 0,
@@ -89,8 +87,7 @@ export function classifyJianpuRhythm(beats: number): JianpuRhythmMeta {
   }
   if (b >= 2.5) {
     return {
-      fraction: "3/4",
-      label: "附点二分",
+      label: "三拍长音",
       dashes: 2,
       dotted: false,
       underline: 0,
@@ -98,8 +95,7 @@ export function classifyJianpuRhythm(beats: number): JianpuRhythmMeta {
   }
   if (b >= 1.75) {
     return {
-      fraction: "1/2",
-      label: "二分音符",
+      label: "二拍长音",
       dashes: 1,
       dotted: false,
       underline: 0,
@@ -107,34 +103,38 @@ export function classifyJianpuRhythm(beats: number): JianpuRhythmMeta {
   }
   if (b >= 1.25) {
     return {
-      fraction: "3/8",
-      label: "附点四分",
+      label: "附点一拍",
       dashes: 0,
       dotted: true,
       underline: 0,
     };
   }
-  if (b >= 0.75) {
+  if (b >= 0.875) {
     return {
-      fraction: "1/4",
-      label: "四分音符",
+      label: "一拍音符",
       dashes: 0,
       dotted: false,
       underline: 0,
     };
   }
+  if (b >= 0.625) {
+    return {
+      label: "附点半拍",
+      dashes: 0,
+      dotted: true,
+      underline: 1,
+    };
+  }
   if (b >= 0.375) {
     return {
-      fraction: "1/8",
-      label: "八分音符",
+      label: "半拍音符",
       dashes: 0,
       dotted: false,
       underline: 1,
     };
   }
   return {
-    fraction: "1/16",
-    label: "十六分音符",
+    label: "四分之一拍",
     dashes: 0,
     dotted: false,
     underline: 2,

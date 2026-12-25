@@ -1115,6 +1115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         pitch_engine = str((pitch_asset.get("meta") or {}).get("engine") or "crepe_onnx")
         time_signature = "4/4"
+        cached_tempo_bpm: float | None = None
+        cached_beat_offset: float | None = None
         if melody_path.is_file():
             try:
                 existing_melody = json.loads(melody_path.read_text(encoding="utf-8"))
@@ -1122,7 +1124,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pitch_engine = str(existing_melody["pitch_engine"])
                 if existing_melody.get("time_signature"):
                     time_signature = str(existing_melody["time_signature"])
-            except (OSError, json.JSONDecodeError):
+                if existing_melody.get("tempo_bpm") is not None:
+                    cached_tempo_bpm = float(existing_melody["tempo_bpm"])
+                if existing_melody.get("beat_offset_sec") is not None:
+                    cached_beat_offset = float(existing_melody["beat_offset_sec"])
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 pass
 
         try:
@@ -1130,7 +1136,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             quantized = segment_pitch_contour(
                 contour,
                 audio_path=audio_path,
-                grid_subdivision=8,
+                tempo_bpm=cached_tempo_bpm,
+                grid_subdivision=16,
                 detail_level=resolved_detail,
             )
         except EngineNotInstalledError as exc:
@@ -1144,9 +1151,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=str(exc),
             ) from exc
 
+        resolved_beat_offset = (
+            cached_beat_offset
+            if (cached_tempo_bpm is not None and cached_beat_offset is not None)
+            else quantized.beat_offset_sec
+        )
+
         melody_payload = {
             "tempo_bpm": quantized.tempo_bpm,
-            "beat_offset_sec": quantized.beat_offset_sec,
+            "beat_offset_sec": resolved_beat_offset,
             "time_signature": time_signature,
             "detail_level": resolved_detail,
             "pitch_engine": pitch_engine,
@@ -1156,6 +1169,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "end_sec": round(float(note.end_sec), 4),
                     "midi": int(note.midi),
                     "confidence": round(float(note.confidence), 4),
+                    "beats": round(float(note.beats), 4) if note.beats is not None else None,
+                    "start_beat": (
+                        round(float(note.start_beat), 4) if note.start_beat is not None else None
+                    ),
                 }
                 for note in quantized.notes
             ],
@@ -1177,7 +1194,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             meta={
                 "note_count": len(quantized.notes),
                 "tempo_bpm": quantized.tempo_bpm,
-                "beat_offset_sec": quantized.beat_offset_sec,
+                "beat_offset_sec": resolved_beat_offset,
                 "time_signature": time_signature,
                 "detail_level": resolved_detail,
                 "pitch_engine": pitch_engine,

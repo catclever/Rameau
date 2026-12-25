@@ -187,6 +187,7 @@ def _install_fake_audio_engines(
         contour: Any,
         *,
         audio_path: Path | None = None,
+        tempo_bpm: float | None = None,
         grid_subdivision: int = 16,
         detail_level: str = "clean",
     ) -> MelodyQuantizationResult:
@@ -194,6 +195,7 @@ def _install_fake_audio_engines(
         recorded["quantize_calls"].append(
             {
                 "audio_path": audio_path,
+                "tempo_bpm": tempo_bpm,
                 "grid_subdivision": grid_subdivision,
                 "detail_level": detail_level,
             }
@@ -367,7 +369,7 @@ def test_worker_analyze_audio_chains_vocals_and_payload_lrc(
     assert recorded["mdx_init"][0]["intra_op_threads"] == settings.onnx_intra_threads
     assert len(recorded["crepe_init"]) == 1
     assert recorded["crepe_init"][0]["intra_op_threads"] == settings.onnx_intra_threads
-    assert recorded["quantize_calls"][0]["grid_subdivision"] == 8
+    assert recorded["quantize_calls"][0]["grid_subdivision"] == 16
     assert recorded["quantize_calls"][0]["detail_level"] == "clean"
 
     song_dir = settings.songs_dir / song["id"]
@@ -382,7 +384,14 @@ def test_worker_analyze_audio_chains_vocals_and_payload_lrc(
     assert melody_data["time_signature"] == "4/4"
     assert melody_data["pitch_engine"] == "crepe_onnx"
     assert len(melody_data["notes"]) == 3
-    assert set(melody_data["notes"][0].keys()) == {"start_sec", "end_sec", "midi", "confidence"}
+    assert set(melody_data["notes"][0].keys()) == {
+        "start_sec",
+        "end_sec",
+        "midi",
+        "confidence",
+        "beats",
+        "start_beat",
+    }
 
     for asset_type in (
         "chords_json",
@@ -446,7 +455,7 @@ def test_on_demand_extract_vocals_and_failure_safety(
     assert done_job["result"]["note_count"] == 3
     assert done_job["result"]["tempo_bpm"] == 120.0
     assert done_job["result"]["pitch_engine"] == "crepe_onnx"
-    assert recorded["quantize_calls"][0]["grid_subdivision"] == 8
+    assert recorded["quantize_calls"][0]["grid_subdivision"] == 16
     assert find_active_song_job(settings.db_path, song_id, "extract_vocals_and_melody") is None
 
     # 2. Failure in enrichment job MUST leave ready song status untouched.

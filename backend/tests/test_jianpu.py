@@ -198,6 +198,7 @@ def test_format_jianpu_note_text_rhythms_and_octaves() -> None:
     assert format_jianpu_note_text("5", 0, 2.0) == "5 -"
     assert format_jianpu_note_text("5", 0, 1.5) == "5."
     assert format_jianpu_note_text("5", 0, 1.0) == "5"
+    assert format_jianpu_note_text("5", 0, 0.75) == "5_."
     assert format_jianpu_note_text("3", 0, 0.5) == "3_"
     assert format_jianpu_note_text("3", 0, 0.25) == "3="
 
