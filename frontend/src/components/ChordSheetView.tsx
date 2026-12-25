@@ -18,6 +18,7 @@ import {
 } from "../api/client";
 import type {
   AlignedChordSheetResponse,
+  BarlineResponse,
   InlineChordResponse,
   JianpuDetailLevel,
   JianpuNoteResponse,
@@ -26,6 +27,17 @@ import type {
   SheetLineResponse,
 } from "../api/types";
 import { formatDuration, formatJobStageLabel } from "../utils/musicTheory";
+import {
+  alignLineSyllablesToNotes,
+  buildMeasureLockedRows,
+  classifyJianpuRhythm,
+  computeMeasureGrid,
+  layoutSyllablesCollisionSafe,
+  type MeasureChordBlock,
+  type MeasureRow,
+  type SheetLayoutMode,
+  type TimedSyllable,
+} from "../utils/sheetLayout";
 import { ChordVoicingPopover, type VoicingTab } from "./ChordVoicingPopover";
 
 interface ChordSheetViewProps {
@@ -49,16 +61,7 @@ interface ChordSheetViewProps {
 }
 
 const JIANPU_TOKEN_RE = /^([#b]?)([1-7])('+|,+)?([._=])?$/;
-const CJK_CHAR_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/;
-const TRAILING_PUNCT_RE = /^[，。！？、；：”’）】》〉」』,.!?;:)\]]$/;
-const LEADING_OPEN_RE = /^[“‘（【《〈「『(\[]$/;
-
-function parseBeatsPerBar(timeSignature: string | null | undefined): number {
-  if (!timeSignature) return 4;
-  const parts = timeSignature.trim().split("/");
-  const num = Number.parseInt(parts[0] ?? "", 10);
-  return Number.isFinite(num) && num >= 1 && num <= 12 ? num : 4;
-}
+const JIANPU_DEGREE_RE = /^([#b]?)([0-7])$/;
 
 function formatLyricOffset(sec: number): string {
   if (!Number.isFinite(sec) || Math.abs(sec) < 0.005) {
@@ -70,96 +73,6 @@ function formatLyricOffset(sec: number): string {
     return `${sign}${rounded.toFixed(1)}s`;
   }
   return `${sign}${rounded.toFixed(2)}s`;
-}
-
-function computeBeatTicks(
-  startSec: number,
-  endSec: number,
-  tempoBpm: number | null | undefined,
-  beatOffsetSec: number | null | undefined,
-  timeSignature: string | null | undefined,
-): number[] {
-  if (!tempoBpm || !Number.isFinite(tempoBpm) || tempoBpm <= 0 || endSec <= startSec) {
-    return [];
-  }
-  const beatsPerBar = parseBeatsPerBar(timeSignature);
-  const beatSec = 60.0 / tempoBpm;
-  const barSec = beatsPerBar * beatSec;
-  if (!Number.isFinite(beatSec) || beatSec <= 0.15) return [];
-
-  const rawPhase =
-    beatOffsetSec !== null && beatOffsetSec !== undefined && Number.isFinite(beatOffsetSec)
-      ? beatOffsetSec
-      : 0;
-  const phase = ((rawPhase % barSec) + barSec) % barSec;
-  const kMin = Math.max(0, Math.ceil((startSec + 1e-4 - phase) / beatSec));
-  const kMax = Math.floor((endSec - 1e-4 - phase) / beatSec);
-  if (kMax < kMin || kMax - kMin > 96) return [];
-
-  const ticks: number[] = [];
-  for (let b = kMin; b <= kMax; b += 1) {
-    if (b % beatsPerBar === 0) continue; // barline already covers this beat
-    const t = phase + b * beatSec;
-    if (t > startSec + 1e-4 && t < endSec - 1e-4) {
-      ticks.push(t);
-    }
-  }
-  return ticks;
-}
-
-function tokenizeLyricForTimeline(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  const tokens: string[] = [];
-  let pendingPrefix = "";
-  let currentLatin = "";
-
-  const flushLatin = () => {
-    if (currentLatin) {
-      tokens.push(pendingPrefix + currentLatin);
-      pendingPrefix = "";
-      currentLatin = "";
-    }
-  };
-
-  for (const ch of trimmed) {
-    if (/\s/.test(ch)) {
-      flushLatin();
-      continue;
-    }
-    if (LEADING_OPEN_RE.test(ch)) {
-      flushLatin();
-      pendingPrefix += ch;
-      continue;
-    }
-    if (TRAILING_PUNCT_RE.test(ch)) {
-      if (currentLatin) {
-        currentLatin += ch;
-        flushLatin();
-      } else if (tokens.length > 0) {
-        tokens[tokens.length - 1] += ch;
-      } else {
-        pendingPrefix += ch;
-      }
-      continue;
-    }
-    if (CJK_CHAR_RE.test(ch)) {
-      flushLatin();
-      tokens.push(pendingPrefix + ch);
-      pendingPrefix = "";
-      continue;
-    }
-    currentLatin += ch;
-  }
-  flushLatin();
-  if (pendingPrefix) {
-    if (tokens.length > 0) {
-      tokens[tokens.length - 1] += pendingPrefix;
-    } else {
-      tokens.push(pendingPrefix);
-    }
-  }
-  return tokens;
 }
 
 function JianpuTokenSpan({ token }: { token: string }) {
@@ -224,7 +137,20 @@ function JianpuNoteRibbon({
   onSeek: (sec: number) => void;
 }) {
   const { hi, lo } = formatOctaveDots(note.octave_shift);
-  const clampedWidth = Math.max(2.4, Math.min(widthPct, 100 - leftPct));
+  const rhythm = classifyJianpuRhythm(note.beats);
+  const durSec = Math.max(0, note.end_sec - note.start_sec);
+  const beatsLabel = Number(note.beats.toFixed(2)).toString();
+  const degreeMatch = JIANPU_DEGREE_RE.exec(note.degree.trim());
+  const accidental = degreeMatch?.[1] ?? "";
+  const digit = degreeMatch?.[2] ?? note.degree;
+  const clampedWidth = Math.max(2.6, Math.min(widthPct, 100 - leftPct));
+  const loDotsTopClass =
+    rhythm.underline === 2
+      ? "-bottom-[10.5px]"
+      : rhythm.underline === 1
+        ? "-bottom-[8px]"
+        : "-bottom-[5px]";
+
   return (
     <button
       type="button"
@@ -232,12 +158,12 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${note.text_token} · ${(note.end_sec - note.start_sec).toFixed(2)}s (${note.beats} 拍)`}
+      title={`${note.degree} · ${rhythm.label} (${rhythm.fraction} · ${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
-        left: `${Math.max(0, Math.min(leftPct, 98))}%`,
+        left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
       }}
-      className={`absolute top-1 bottom-1 flex items-center rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${
+      className={`absolute top-0.5 bottom-0.5 flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors border-l-2 ${
         isCurrent
           ? "bg-patina text-white border-patina font-bold z-10 shadow-2xs"
           : isPast
@@ -245,19 +171,87 @@ function JianpuNoteRibbon({
             : "bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25"
       }`}
     >
-      <span className="inline-flex items-center leading-none whitespace-nowrap">
-        {hi > 0 && (
-          <sup className="mr-[1px] text-[9px] leading-none">
-            {"·".repeat(hi)}
-          </sup>
+      {/* Traditional printed Jianpu note symbol */}
+      <span className="inline-flex items-center shrink-0 leading-none">
+        {accidental && (
+          <span className="mr-[0.5px] -translate-y-[3px] text-[9px] font-semibold leading-none">
+            {accidental}
+          </span>
         )}
-        <span>{note.degree}</span>
-        {lo > 0 && (
-          <sub className="ml-[1px] text-[9px] leading-none">
-            {"·".repeat(lo)}
-          </sub>
+        <span className="relative inline-flex flex-col items-center justify-center leading-none">
+          {hi > 0 && (
+            <span
+              aria-hidden="true"
+              className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-[1.5px] ${
+                hi >= 2 ? "-top-[8px]" : "-top-[4.5px]"
+              }`}
+            >
+              {Array.from({ length: hi }).map((_, i) => (
+                <span
+                  key={i}
+                  className="block h-[2.5px] w-[2.5px] rounded-full bg-current"
+                />
+              ))}
+            </span>
+          )}
+          <span className="text-[12.5px] font-bold leading-none">{digit}</span>
+          {rhythm.underline === 1 && (
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-[3px] left-[-1px] right-[-1px] h-[1.5px] rounded-full bg-current"
+            />
+          )}
+          {rhythm.underline === 2 && (
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-[5.5px] left-[-1px] right-[-1px] flex flex-col gap-[1.5px]"
+            >
+              <span className="block h-[1.25px] w-full rounded-full bg-current" />
+              <span className="block h-[1.25px] w-full rounded-full bg-current" />
+            </span>
+          )}
+          {lo > 0 && (
+            <span
+              aria-hidden="true"
+              className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-[1.5px] ${loDotsTopClass}`}
+            >
+              {Array.from({ length: lo }).map((_, i) => (
+                <span
+                  key={i}
+                  className="block h-[2.5px] w-[2.5px] rounded-full bg-current"
+                />
+              ))}
+            </span>
+          )}
+        </span>
+        {rhythm.dotted && (
+          <span
+            aria-hidden="true"
+            className="ml-[2px] -translate-y-[0.5px] text-[11px] font-bold leading-none"
+          >
+            •
+          </span>
         )}
       </span>
+
+      {/* Spaced extension dashes along sustained notes */}
+      {rhythm.dashes > 0 && (
+        <span
+          aria-hidden="true"
+          className="ml-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[11px] font-semibold leading-none opacity-60"
+        >
+          {Array.from({ length: rhythm.dashes }).map((_, i) => (
+            <span key={i}>-</span>
+          ))}
+        </span>
+      )}
+
+      {/* Subtle fractional duration badge on wide ribbons */}
+      {widthPct >= 10 && (
+        <span className="ml-auto shrink-0 pl-1 text-[9px] font-medium leading-none opacity-70 tabular-nums">
+          {rhythm.fraction}
+        </span>
+      )}
     </button>
   );
 }
@@ -304,6 +298,7 @@ export function ChordSheetView({
   const [showJianpu, setShowJianpu] = useState(true);
   const [showLyrics, setShowLyrics] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [layoutMode, setLayoutMode] = useState<SheetLayoutMode>("phrase");
   const [requantizingLevel, setRequantizingLevel] =
     useState<JianpuDetailLevel | null>(null);
   const [updatingLyricOffset, setUpdatingLyricOffset] = useState(false);
@@ -332,6 +327,26 @@ export function ChordSheetView({
 
   const activeLineRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledIdxRef = useRef<number>(-1);
+  const scoreSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const [laneWidthPx, setLaneWidthPx] = useState(680);
+
+  // Measure horizontal lane width for collision-safe syllable snapping
+  useEffect(() => {
+    const el = scoreSurfaceRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = (width: number) => {
+      const gutterReserve = isAudioSong ? 96 : 40;
+      setLaneWidthPx(Math.max(260, Math.round(width - gutterReserve)));
+    };
+    updateWidth(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isAudioSong]);
 
   // Reset per-song local UI state when switching songs
   useEffect(() => {
@@ -342,7 +357,21 @@ export function ChordSheetView({
     lastScrolledIdxRef.current = -1;
   }, [songId]);
 
-  // Determine active line index from currentTime
+  const canUseMeasureLayout =
+    isAudioSong && Boolean(sheet?.tempo_bpm && sheet.tempo_bpm > 0);
+  const effectiveLayoutMode: SheetLayoutMode = canUseMeasureLayout
+    ? layoutMode
+    : "phrase";
+
+  const measureRows = useMemo<MeasureRow[]>(() => {
+    if (!sheet || effectiveLayoutMode === "phrase") return [];
+    return buildMeasureLockedRows(
+      sheet,
+      effectiveLayoutMode === "2bars" ? 2 : 4,
+    );
+  }, [sheet, effectiveLayoutMode]);
+
+  // Determine active line index from currentTime (phrase mode)
   const activeLineIndex = useMemo(() => {
     if (!sheet || !isAudioSong || sheet.lines.length === 0) return -1;
     for (let i = 0; i < sheet.lines.length; i += 1) {
@@ -354,9 +383,39 @@ export function ChordSheetView({
     return -1;
   }, [sheet, isAudioSong, currentTime]);
 
+  // Determine active measure row index from currentTime (measure-locked modes)
+  const activeMeasureRowIndex = useMemo(() => {
+    if (!isAudioSong || measureRows.length === 0) return -1;
+    for (let i = 0; i < measureRows.length; i += 1) {
+      const row = measureRows[i];
+      const lowerBound = row.rowIndex === 0 ? Math.min(0, row.startSec) : row.startSec;
+      if (currentTime >= lowerBound && currentTime < row.endSec) {
+        return i;
+      }
+    }
+    return -1;
+  }, [isAudioSong, measureRows, currentTime]);
+
+  const activeScrollTargetIdx =
+    effectiveLayoutMode === "phrase" ? activeLineIndex : activeMeasureRowIndex;
+
   // Determine active chord timestamp
   const activeChordTimestamp = useMemo(() => {
-    if (activeLineIndex < 0 || !sheet) return null;
+    if (!sheet) return null;
+    if (effectiveLayoutMode !== "phrase") {
+      if (activeMeasureRowIndex < 0) return null;
+      const row = measureRows[activeMeasureRowIndex];
+      if (!row || row.chords.length === 0) return null;
+      let currentTs: number | null = null;
+      for (const blk of row.chords) {
+        if (blk.startSec <= currentTime + 0.05) {
+          currentTs = blk.ic.timestamp_sec;
+        }
+      }
+      return currentTs ?? row.chords[0].ic.timestamp_sec;
+    }
+
+    if (activeLineIndex < 0) return null;
     const line = sheet.lines[activeLineIndex];
     if (!line || line.chords.length === 0) return null;
     const sorted = [...line.chords].sort(
@@ -369,13 +428,20 @@ export function ChordSheetView({
       }
     }
     return currentTs ?? sorted[0].timestamp_sec;
-  }, [sheet, activeLineIndex, currentTime]);
+  }, [
+    sheet,
+    effectiveLayoutMode,
+    activeMeasureRowIndex,
+    measureRows,
+    activeLineIndex,
+    currentTime,
+  ]);
 
-  // Auto-scroll active line into view when playing
+  // Auto-scroll active line/measure row into view when playing
   useEffect(() => {
-    if (!autoScroll || !isPlaying || activeLineIndex < 0) return;
-    if (lastScrolledIdxRef.current === activeLineIndex) return;
-    lastScrolledIdxRef.current = activeLineIndex;
+    if (!autoScroll || !isPlaying || activeScrollTargetIdx < 0) return;
+    if (lastScrolledIdxRef.current === activeScrollTargetIdx) return;
+    lastScrolledIdxRef.current = activeScrollTargetIdx;
     const node = activeLineRef.current;
     if (!node) return;
     const reduced = window.matchMedia(
@@ -385,7 +451,7 @@ export function ChordSheetView({
       behavior: reduced ? "auto" : "smooth",
       block: "center",
     });
-  }, [autoScroll, isPlaying, activeLineIndex]);
+  }, [autoScroll, isPlaying, activeScrollTargetIdx]);
 
   // Close export dropdown on Escape or outside click
   useEffect(() => {
@@ -632,6 +698,296 @@ export function ChordSheetView({
     );
   };
 
+  const renderTimelineRow = ({
+    startSec,
+    endSec,
+    chordBlocks,
+    jianpuNotes,
+    jianpuText,
+    syllables,
+    existingBarlines,
+    isActive,
+    forceShowGrid,
+  }: {
+    startSec: number;
+    endSec: number;
+    chordBlocks: MeasureChordBlock[];
+    jianpuNotes: JianpuNoteResponse[];
+    jianpuText: string | null;
+    syllables: TimedSyllable[];
+    existingBarlines?: BarlineResponse[];
+    isActive: boolean;
+    forceShowGrid: boolean;
+  }) => {
+    const rowSpan = Math.max(0.01, endSec - startSec);
+    const grid = computeMeasureGrid(
+      startSec,
+      endSec,
+      sheet.tempo_bpm,
+      sheet.beat_offset_sec,
+      sheet.time_signature,
+      existingBarlines,
+    );
+    const hasLineJianpu =
+      showJianpu && (jianpuNotes.length > 0 || Boolean(jianpuText));
+    const showChordLane =
+      showChords && (chordBlocks.length > 0 || forceShowGrid);
+    const showJianpuLane =
+      showJianpu &&
+      (jianpuNotes.length > 0 ||
+        Boolean(jianpuText) ||
+        (forceShowGrid && sheet.has_jianpu));
+    const showTimelineLanes = showChordLane || showJianpuLane;
+
+    const { placed: placedSyllables, overflowed: syllablesOverflowed } =
+      showLyrics && syllables.length > 0
+        ? layoutSyllablesCollisionSafe(
+            syllables,
+            startSec,
+            endSec,
+            laneWidthPx,
+          )
+        : { placed: [], overflowed: false };
+
+    return (
+      <div
+        className={`relative space-y-1.5 select-none ${
+          grid.barlines.length > 0 && showTimelineLanes
+            ? "pt-4 pb-0.5"
+            : "py-0.5"
+        }`}
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const ratio = Math.max(
+            0,
+            Math.min(1, (e.clientX - rect.left) / rect.width),
+          );
+          onSeek(Math.max(0, startSec + ratio * rowSpan));
+        }}
+      >
+        {/* Chord + Jianpu Timeline Lanes with Measure Shading, Barlines & Beat Ticks */}
+        {showTimelineLanes && (
+          <div className="relative space-y-1.5">
+            {/* Alternating Even/Odd Measure Bands */}
+            {(grid.bands.length > 0 || startSec < 0) && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-sm"
+              >
+                {grid.bands.map((band) =>
+                  band.isEven ? (
+                    <div
+                      key={`band-${band.barNumber}`}
+                      style={{
+                        left: `${band.leftPct}%`,
+                        width: `${band.widthPct}%`,
+                      }}
+                      className="absolute inset-y-0 bg-stone/22"
+                    />
+                  ) : null,
+                )}
+                {startSec < 0 && (
+                  <div
+                    style={{
+                      left: "0%",
+                      width: `${Math.min(100, (-startSec / rowSpan) * 100)}%`,
+                    }}
+                    className="absolute inset-y-0 bg-panel/75"
+                  />
+                )}
+              </div>
+            )}
+
+            {/* Crisp 1.5px Barlines, Top Measure Tags, and Quarter-Beat Ticks */}
+            {(grid.barlines.length > 0 || grid.beatTicks.length > 0) && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-10 overflow-visible"
+              >
+                {grid.beatTicks.map((tBeat, bIdx) => {
+                  const tickPct = ((tBeat - startSec) / rowSpan) * 100;
+                  if (tickPct <= 0.5 || tickPct >= 99.5) return null;
+                  return (
+                    <div
+                      key={`bt-${bIdx}`}
+                      style={{ left: `${tickPct}%` }}
+                      className="absolute top-0.5 bottom-0.5 w-px border-l border-dashed border-stone/75 opacity-75"
+                    />
+                  );
+                })}
+                {grid.barlines.map((bar) => {
+                  const isRightEdge = bar.pct >= 99.2;
+                  const isLeftEdge = bar.pct <= 0.8;
+                  return (
+                    <div
+                      key={`bar-${bar.barNumber}-${bar.timeSec.toFixed(3)}`}
+                      style={{ left: `${bar.pct}%` }}
+                      className="absolute inset-y-0 w-[1.5px] bg-ink/35"
+                    >
+                      {!isRightEdge && (
+                        <span
+                          className={`absolute -top-4 font-mono text-[9.5px] font-semibold leading-none text-muted tabular-nums ${
+                            bar.pct > 94
+                              ? "-translate-x-full pr-0.5"
+                              : isLeftEdge
+                                ? "pl-0.5"
+                                : "pl-1"
+                          }`}
+                        >
+                          M{bar.barNumber}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Proportional Chord Duration Lane */}
+            {showChordLane && (
+              <div className="relative z-[5] h-7 w-full">
+                {chordBlocks.map((block, idx) => {
+                  const isCur =
+                    isActive &&
+                    currentTime >= block.startSec &&
+                    currentTime < block.endSec;
+                  const isPast = isActive && currentTime >= block.endSec;
+                  return (
+                    <div
+                      key={`cblk-${idx}-${block.ic.chord}-${block.startSec.toFixed(2)}`}
+                      style={{
+                        left: `${Math.max(0, Math.min(block.leftPct, 98))}%`,
+                        width: `${Math.max(
+                          4,
+                          Math.min(
+                            block.widthPct,
+                            100 - Math.max(0, block.leftPct),
+                          ),
+                        )}%`,
+                      }}
+                      className={`absolute top-0 bottom-0 flex items-center rounded-sm border-l-2 pl-1 pr-0.5 overflow-hidden transition-colors ${
+                        isCur
+                          ? "bg-burgundy/12 border-burgundy"
+                          : isPast
+                            ? "bg-burgundy/5 border-burgundy/40"
+                            : block.isContinuation
+                              ? "bg-panel/30 border-stone/70 opacity-85 hover:bg-burgundy/8"
+                              : "bg-panel/45 border-stone hover:bg-burgundy/8"
+                      }`}
+                    >
+                      {renderChordButton(block.ic, `tl-${idx}`, isActive)}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Proportional Jianpu Note Duration Lane */}
+            {showJianpuLane &&
+              (jianpuNotes.length > 0 ? (
+                <div className="relative z-[5] h-11 w-full border-y border-stone/35 bg-paper/35">
+                  {jianpuNotes.map((note, idx) => {
+                    const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
+                    const nWidth =
+                      ((note.end_sec - note.start_sec) / rowSpan) * 100;
+                    const isCur =
+                      isActive &&
+                      currentTime >= note.start_sec &&
+                      currentTime < note.end_sec;
+                    const isPast = isActive && currentTime >= note.end_sec;
+                    return (
+                      <JianpuNoteRibbon
+                        key={`jp-${idx}-${note.start_sec}`}
+                        note={note}
+                        leftPct={nLeft}
+                        widthPct={nWidth}
+                        isCurrent={isCur}
+                        isPast={isPast}
+                        onSeek={onSeek}
+                      />
+                    );
+                  })}
+                </div>
+              ) : jianpuText ? (
+                <div className="relative z-[5]">
+                  <JianpuRow text={jianpuText} />
+                </div>
+              ) : (
+                <div className="relative z-[5] h-11 w-full border-y border-stone/35 bg-paper/25" />
+              ))}
+          </div>
+        )}
+
+        {/* Note-Anchored Lyric Syllables with Collision-Safe Alignment */}
+        {showLyrics && placedSyllables.length > 0 && (
+          syllablesOverflowed ? (
+            <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[15.5px] leading-relaxed">
+              {placedSyllables.map((syl, sIdx) => {
+                const isSylCurrent =
+                  isActive &&
+                  currentTime >= syl.startSec &&
+                  currentTime < syl.endSec;
+                const isSylSung = isActive && currentTime >= syl.endSec;
+                return (
+                  <span
+                    key={`lsyl-${sIdx}`}
+                    className={`transition-colors ${
+                      isSylCurrent
+                        ? "text-burgundy font-semibold"
+                        : isSylSung
+                          ? "text-ink font-medium"
+                          : isActive
+                            ? "text-ink/80"
+                            : "text-ink/85"
+                    }`}
+                  >
+                    {syl.text}
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="relative min-h-[1.75rem] w-full text-[15.5px] leading-relaxed">
+              {placedSyllables.map((syl, sIdx) => {
+                const isSylCurrent =
+                  isActive &&
+                  currentTime >= syl.startSec &&
+                  currentTime < syl.endSec;
+                const isSylSung = isActive && currentTime >= syl.endSec;
+                return (
+                  <span
+                    key={`lsyl-${sIdx}`}
+                    style={{ left: `${syl.leftPct}%` }}
+                    className={`absolute top-0 whitespace-nowrap transition-colors ${
+                      isSylCurrent
+                        ? "text-burgundy font-semibold"
+                        : isSylSung
+                          ? "text-ink font-medium"
+                          : isActive
+                            ? "text-ink/80"
+                            : "text-ink/85"
+                    }`}
+                  >
+                    {syl.text}
+                  </span>
+                );
+              })}
+            </div>
+          )
+        )}
+
+        {!showTimelineLanes &&
+          (!showLyrics || placedSyllables.length === 0) &&
+          !hasLineJianpu && (
+            <p className="text-xs italic text-muted/75">
+              {forceShowGrid ? "（空小节）" : "已隐藏当前图层。"}
+            </p>
+          )}
+      </div>
+    );
+  };
+
   const renderLineContent = (
     line: SheetLineResponse,
     isLineActive: boolean,
@@ -647,231 +1003,42 @@ export function ChordSheetView({
       const orderedChords = [...line.chords].sort(
         (a, b) => a.timestamp_sec - b.timestamp_sec,
       );
-      const chordBlocks = orderedChords.map((ic, idx) => {
-        const start = Math.max(line.start_sec, ic.timestamp_sec);
+      const chordBlocks: MeasureChordBlock[] = orderedChords.map((ic, idx) => {
+        const startSec = Math.max(line.start_sec, ic.timestamp_sec);
         const nextStart =
           idx + 1 < orderedChords.length
             ? orderedChords[idx + 1].timestamp_sec
             : line.end_sec;
-        const end = Math.max(start + 0.12, Math.min(line.end_sec, nextStart));
+        const endSec = Math.max(
+          startSec + 0.12,
+          Math.min(line.end_sec, nextStart),
+        );
         return {
           ic,
-          start,
-          end,
-          leftPct: ((start - line.start_sec) / lineSpan) * 100,
-          widthPct: ((end - start) / lineSpan) * 100,
-          isCurrent:
-            isLineActive && currentTime >= start && currentTime < end,
-          isPast: isLineActive && currentTime >= end,
+          startSec,
+          endSec,
+          leftPct: ((startSec - line.start_sec) / lineSpan) * 100,
+          widthPct: ((endSec - startSec) / lineSpan) * 100,
+          isContinuation: false,
         };
       });
 
-      const barlines = line.barlines ?? [];
-      const beatTicks = computeBeatTicks(
-        line.start_sec,
-        line.end_sec,
-        sheet.tempo_bpm,
-        sheet.beat_offset_sec,
-        sheet.time_signature,
-      );
-      const showTimelineLanes =
-        (showChords && chordBlocks.length > 0) || hasLineJianpu;
-
-      // Active vocal span for proportional lyric distribution
-      let vocalStart = line.start_sec;
-      let vocalEnd = line.end_sec;
-      if (timedJianpu.length > 0) {
-        const minStart = Math.min(...timedJianpu.map((n) => n.start_sec));
-        const maxEnd = Math.max(...timedJianpu.map((n) => n.end_sec));
-        vocalStart = Math.max(line.start_sec, Math.min(line.end_sec, minStart));
-        vocalEnd = Math.max(vocalStart, Math.min(line.end_sec, maxEnd));
-      }
-      const rawStartPct = Math.max(
-        0,
-        Math.min(55, ((vocalStart - line.start_sec) / lineSpan) * 100),
-      );
-      const rawEndPct = Math.max(
-        rawStartPct,
-        Math.min(100, ((vocalEnd - line.start_sec) / lineSpan) * 100),
-      );
-      let spanWidthPct = Math.max(45, rawEndPct - rawStartPct);
-      let spanLeftPct = rawStartPct;
-      if (spanLeftPct + spanWidthPct > 100) {
-        spanWidthPct = Math.min(100, spanWidthPct);
-        spanLeftPct = Math.max(0, 100 - spanWidthPct);
-      }
-      const lyricTokens =
+      const syllables =
         showLyrics && line.kind === "lyric" && line.text
-          ? tokenizeLyricForTimeline(line.text)
+          ? alignLineSyllablesToNotes(line)
           : [];
-      const activeVocalDur = Math.max(0.1, vocalEnd - vocalStart);
 
-      return (
-        <div
-          className={`relative space-y-1.5 select-none ${
-            barlines.length > 0 && showTimelineLanes ? "pt-3.5 pb-0.5" : "py-0.5"
-          }`}
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (rect.width <= 0) return;
-            const ratio = Math.max(
-              0,
-              Math.min(1, (e.clientX - rect.left) / rect.width),
-            );
-            onSeek(line.start_sec + ratio * lineSpan);
-          }}
-        >
-          {/* Chord + Jianpu Timeline Lanes with Standard Barlines & Beat Ticks */}
-          {showTimelineLanes && (
-            <div className="relative space-y-1.5">
-              {(barlines.length > 0 || beatTicks.length > 0) && (
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-10 overflow-visible"
-                >
-                  {beatTicks.map((tBeat, bIdx) => {
-                    const tickPct = ((tBeat - line.start_sec) / lineSpan) * 100;
-                    if (tickPct <= 0.5 || tickPct >= 99.5) return null;
-                    return (
-                      <div
-                        key={`bt-${bIdx}`}
-                        style={{ left: `${tickPct}%` }}
-                        className="absolute top-1 bottom-1 w-px bg-stone/65 opacity-60"
-                      />
-                    );
-                  })}
-                  {barlines.map((bar) => {
-                    const barPct = Math.max(
-                      0,
-                      Math.min(100, ((bar.time_sec - line.start_sec) / lineSpan) * 100),
-                    );
-                    const alignRight = barPct > 94;
-                    return (
-                      <div
-                        key={`bar-${bar.bar_number}-${bar.time_sec}`}
-                        style={{ left: `${barPct}%` }}
-                        className="absolute inset-y-0 w-[1.5px] bg-ink/28"
-                      >
-                        <span
-                          className={`absolute -top-3.5 font-mono text-[9px] font-semibold leading-none text-muted/80 tabular-nums ${
-                            alignRight ? "-translate-x-full pr-0.5" : "pl-0.5"
-                          }`}
-                        >
-                          M{bar.bar_number}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Proportional Chord Duration Lane */}
-              {showChords && chordBlocks.length > 0 && (
-                <div className="relative h-7 w-full">
-                  {chordBlocks.map((block, idx) => (
-                    <div
-                      key={`cblk-${idx}-${block.ic.chord}`}
-                      style={{
-                        left: `${Math.max(0, Math.min(block.leftPct, 98))}%`,
-                        width: `${Math.max(4, Math.min(block.widthPct, 100 - Math.max(0, block.leftPct)))}%`,
-                      }}
-                      className={`absolute top-0 bottom-0 flex items-center rounded-sm border-l-2 pl-1 pr-0.5 overflow-hidden transition-colors ${
-                        block.isCurrent
-                          ? "bg-burgundy/12 border-burgundy"
-                          : block.isPast
-                            ? "bg-burgundy/5 border-burgundy/40"
-                            : "bg-panel/45 border-stone hover:bg-burgundy/8"
-                      }`}
-                    >
-                      {renderChordButton(block.ic, `tl-${idx}`, isLineActive)}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Proportional Jianpu Note Duration Lane */}
-              {hasLineJianpu &&
-                (timedJianpu.length > 0 ? (
-                  <div className="relative h-8 w-full border-y border-stone/35 bg-paper/45">
-                    {timedJianpu.map((note, idx) => {
-                      const nLeft = ((note.start_sec - line.start_sec) / lineSpan) * 100;
-                      const nWidth = ((note.end_sec - note.start_sec) / lineSpan) * 100;
-                      const isCur =
-                        isLineActive &&
-                        currentTime >= note.start_sec &&
-                        currentTime < note.end_sec;
-                      const isPast = isLineActive && currentTime >= note.end_sec;
-                      return (
-                        <JianpuNoteRibbon
-                          key={`jp-${idx}-${note.start_sec}`}
-                          note={note}
-                          leftPct={nLeft}
-                          widthPct={nWidth}
-                          isCurrent={isCur}
-                          isPast={isPast}
-                          onSeek={onSeek}
-                        />
-                      );
-                    })}
-                  </div>
-                ) : (
-                  line.jianpu_text && <JianpuRow text={line.jianpu_text} />
-                ))}
-            </div>
-          )}
-
-          {/* Proportional Lyric Layout across Active Vocal Span */}
-          {showLyrics && line.kind === "lyric" && line.text && (
-            lyricTokens.length > 1 ? (
-              <div
-                style={{
-                  marginLeft: `${spanLeftPct}%`,
-                  width: `${spanWidthPct}%`,
-                }}
-                className="flex flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 text-[15.5px] leading-relaxed"
-              >
-                {lyricTokens.map((tok, tIdx) => {
-                  const tokStart =
-                    vocalStart + (tIdx / lyricTokens.length) * activeVocalDur;
-                  const tokEnd =
-                    vocalStart + ((tIdx + 1) / lyricTokens.length) * activeVocalDur;
-                  const isTokCurrent =
-                    isLineActive && currentTime >= tokStart && currentTime < tokEnd;
-                  const isTokSung = isLineActive && currentTime >= tokEnd;
-                  return (
-                    <span
-                      key={`ltok-${tIdx}`}
-                      className={`transition-colors ${
-                        isTokCurrent
-                          ? "text-burgundy font-semibold"
-                          : isTokSung
-                            ? "text-ink font-medium"
-                            : isLineActive
-                              ? "text-ink/80"
-                              : "text-ink/85"
-                      }`}
-                    >
-                      {tok}
-                    </span>
-                  );
-                })}
-              </div>
-            ) : (
-              <p
-                style={{
-                  marginLeft: `${spanLeftPct}%`,
-                  width: `${spanWidthPct}%`,
-                }}
-                className={`text-[15.5px] leading-relaxed tracking-wide transition-colors ${
-                  isLineActive ? "text-burgundy font-medium" : "text-ink/85"
-                }`}
-              >
-                {line.text}
-              </p>
-            )
-          )}
-        </div>
-      );
+      return renderTimelineRow({
+        startSec: line.start_sec,
+        endSec: line.end_sec,
+        chordBlocks,
+        jianpuNotes: timedJianpu,
+        jianpuText: line.jianpu_text,
+        syllables,
+        existingBarlines: line.barlines,
+        isActive: isLineActive,
+        forceShowGrid: false,
+      });
     }
 
     if (line.kind === "instrumental") {
@@ -1201,6 +1368,39 @@ export function ChordSheetView({
               跟随滚动
             </button>
           )}
+
+          {canUseMeasureLayout && (
+            <div
+              role="group"
+              aria-label="曲谱视图模式"
+              className="ml-1 inline-flex items-center rounded-full border border-stone bg-paper p-0.5 text-[11px]"
+            >
+              {(
+                [
+                  { id: "phrase", label: "按乐句" },
+                  { id: "2bars", label: "2小节" },
+                  { id: "4bars", label: "4小节" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={effectiveLayoutMode === opt.id}
+                  onClick={() => {
+                    setLayoutMode(opt.id);
+                    lastScrolledIdxRef.current = -1;
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                    effectiveLayoutMode === opt.id
+                      ? "bg-burgundy text-white"
+                      : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Right: Lyric Offset Micro-Control + Edit LRC + Export Dropdown */}
@@ -1364,10 +1564,105 @@ export function ChordSheetView({
       </div>
 
       {/* Continuous Non-Card Editorial Score Surface */}
-      <div className="rounded-2xl border border-stone/75 bg-surface/95 shadow-2xs overflow-hidden">
+      <div
+        ref={scoreSurfaceRef}
+        className="rounded-2xl border border-stone/75 bg-surface/95 shadow-2xs overflow-hidden"
+      >
         {sheet.lines.length === 0 ? (
           <div className="p-8 text-center text-sm text-muted">
             暂无可展示的曲谱行。
+          </div>
+        ) : effectiveLayoutMode !== "phrase" ? (
+          <div className="divide-y divide-stone/45">
+            {measureRows.map((row) => {
+              const isActive = row.rowIndex === activeMeasureRowIndex;
+              const rowSpan = Math.max(0.01, row.endSec - row.startSec);
+              const showPlayhead = isActive && isAudioSong;
+              const playheadPct = showPlayhead
+                ? Math.max(
+                    0,
+                    Math.min(100, ((currentTime - row.startSec) / rowSpan) * 100),
+                  )
+                : 0;
+              const seekSec = Math.max(0, row.startSec);
+
+              return (
+                <div
+                  key={`mrow-${row.rowIndex}-${row.firstBarNumber}`}
+                  ref={isActive ? activeLineRef : undefined}
+                  className={`group relative px-4 lg:px-5 py-3 transition-colors ${
+                    isActive ? "bg-burgundy/[0.035]" : "hover:bg-paper/70"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    {/* Left Timestamp + Measure Range Gutter */}
+                    <button
+                      type="button"
+                      onClick={() => onSeek(seekSec)}
+                      aria-label={`从 M${row.firstBarNumber} (${formatDuration(seekSec)}) 开始播放`}
+                      className={`mt-0.5 w-11 shrink-0 rounded py-0.5 text-left font-mono text-[11px] leading-tight tabular-nums transition-colors ${
+                        isActive
+                          ? "text-burgundy font-bold"
+                          : "text-muted/75 hover:text-ink"
+                      }`}
+                    >
+                      <div>{formatDuration(seekSec)}</div>
+                      <div className="text-[9.5px] opacity-75">
+                        M{row.firstBarNumber}–{row.lastBarNumber}
+                      </div>
+                    </button>
+
+                    {/* Equal-Speed Timeline Lane + Playhead Locator */}
+                    <div className="relative min-w-0 flex-1 space-y-1">
+                      {showPlayhead && (
+                        <>
+                          <div
+                            aria-hidden="true"
+                            style={{ width: `${playheadPct}%` }}
+                            className="pointer-events-none absolute inset-y-0 left-0 bg-burgundy/[0.05]"
+                          />
+                          <div
+                            aria-hidden="true"
+                            style={{ left: `${playheadPct}%` }}
+                            className="pointer-events-none absolute -top-1 -bottom-1 z-20 w-[2px] bg-burgundy shadow-[0_0_6px_rgba(114,47,55,0.45)]"
+                          >
+                            <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 rounded-[1px] bg-burgundy" />
+                          </div>
+                        </>
+                      )}
+
+                      {row.labels.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {row.labels.map((lbl, lIdx) => (
+                            <span
+                              key={`mlbl-${lIdx}-${lbl.text}`}
+                              className={`inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                                lbl.kind === "instrumental"
+                                  ? "bg-panel text-muted"
+                                  : "bg-burgundy-tint text-burgundy"
+                              }`}
+                            >
+                              {lbl.text}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {renderTimelineRow({
+                        startSec: row.startSec,
+                        endSec: row.endSec,
+                        chordBlocks: row.chords,
+                        jianpuNotes: row.jianpuNotes,
+                        jianpuText: null,
+                        syllables: row.syllables,
+                        isActive,
+                        forceShowGrid: true,
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div className="divide-y divide-stone/45">

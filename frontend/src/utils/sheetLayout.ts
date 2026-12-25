@@ -1,0 +1,716 @@
+import type {
+  AlignedChordSheetResponse,
+  BarlineResponse,
+  InlineChordResponse,
+  JianpuNoteResponse,
+  SheetLineResponse,
+} from "../api/types";
+
+export type SheetLayoutMode = "phrase" | "2bars" | "4bars";
+
+export interface JianpuRhythmMeta {
+  fraction: "1/1" | "3/4" | "1/2" | "3/8" | "1/4" | "1/8" | "1/16";
+  label: string;
+  dashes: number;
+  dotted: boolean;
+  underline: 0 | 1 | 2;
+}
+
+export interface TimedSyllable {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface PlacedSyllable extends TimedSyllable {
+  leftPct: number;
+}
+
+export interface MeasureBand {
+  barNumber: number;
+  startSec: number;
+  endSec: number;
+  leftPct: number;
+  widthPct: number;
+  isEven: boolean;
+}
+
+export interface MeasureBarline {
+  barNumber: number;
+  timeSec: number;
+  pct: number;
+}
+
+export interface MeasureGrid {
+  bands: MeasureBand[];
+  barlines: MeasureBarline[];
+  beatTicks: number[];
+}
+
+export interface MeasureChordBlock {
+  ic: InlineChordResponse;
+  startSec: number;
+  endSec: number;
+  leftPct: number;
+  widthPct: number;
+  isContinuation: boolean;
+}
+
+export interface MeasureRow {
+  rowIndex: number;
+  startSec: number;
+  endSec: number;
+  firstBarNumber: number;
+  lastBarNumber: number;
+  labels: { text: string; kind: "lyric" | "instrumental" }[];
+  chords: MeasureChordBlock[];
+  jianpuNotes: JianpuNoteResponse[];
+  syllables: TimedSyllable[];
+}
+
+const CJK_CHAR_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/;
+const TRAILING_PUNCT_RE = /^[，。！？、；：”’）】》〉」』~～…,.!?;:)\]]$/;
+const LEADING_OPEN_RE = /^[“‘（【《〈「『(\[]$/;
+const HYPHEN_CHARS = new Set(["-", "\u2010", "\u2011"]);
+
+/**
+ * Classify a note's beat duration into standard printed Jianpu rhythm metadata.
+ */
+export function classifyJianpuRhythm(beats: number): JianpuRhythmMeta {
+  const b = Number.isFinite(beats) ? beats : 1;
+  if (b >= 3.5) {
+    return {
+      fraction: "1/1",
+      label: "全音符",
+      dashes: 3,
+      dotted: false,
+      underline: 0,
+    };
+  }
+  if (b >= 2.5) {
+    return {
+      fraction: "3/4",
+      label: "附点二分",
+      dashes: 2,
+      dotted: false,
+      underline: 0,
+    };
+  }
+  if (b >= 1.75) {
+    return {
+      fraction: "1/2",
+      label: "二分音符",
+      dashes: 1,
+      dotted: false,
+      underline: 0,
+    };
+  }
+  if (b >= 1.25) {
+    return {
+      fraction: "3/8",
+      label: "附点四分",
+      dashes: 0,
+      dotted: true,
+      underline: 0,
+    };
+  }
+  if (b >= 0.75) {
+    return {
+      fraction: "1/4",
+      label: "四分音符",
+      dashes: 0,
+      dotted: false,
+      underline: 0,
+    };
+  }
+  if (b >= 0.375) {
+    return {
+      fraction: "1/8",
+      label: "八分音符",
+      dashes: 0,
+      dotted: false,
+      underline: 1,
+    };
+  }
+  return {
+    fraction: "1/16",
+    label: "十六分音符",
+    dashes: 0,
+    dotted: false,
+    underline: 2,
+  };
+}
+
+export function parseBeatsPerBar(timeSignature: string | null | undefined): number {
+  if (!timeSignature) return 4;
+  const parts = timeSignature.trim().split("/");
+  const num = Number.parseInt(parts[0] ?? "", 10);
+  return Number.isFinite(num) && num >= 1 && num <= 12 ? num : 4;
+}
+
+/**
+ * Tokenize lyrics into singable syllable tokens:
+ * - Splits Latin/English words on BOTH whitespace and internal hyphens ("-"),
+ *   keeping each hyphen attached to the preceding syllable (e.g. "Pia-pia-pia-no" ->
+ *   ["Pia-", "pia-", "pia-", "no"], "Um-pa-pa" -> ["Um-", "pa-", "pa"]).
+ * - Splits CJK text into individual characters with trailing punctuation attached.
+ */
+export function tokenizeLyricForTimeline(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const tokens: string[] = [];
+  let pendingPrefix = "";
+  let currentLatin = "";
+
+  const flushLatin = () => {
+    if (currentLatin) {
+      tokens.push(pendingPrefix + currentLatin);
+      pendingPrefix = "";
+      currentLatin = "";
+    }
+  };
+
+  for (const ch of trimmed) {
+    if (/\s/.test(ch)) {
+      flushLatin();
+      continue;
+    }
+    if (LEADING_OPEN_RE.test(ch)) {
+      flushLatin();
+      pendingPrefix += ch;
+      continue;
+    }
+    if (HYPHEN_CHARS.has(ch)) {
+      if (currentLatin) {
+        currentLatin += ch;
+        flushLatin();
+      } else if (tokens.length > 0 && CJK_CHAR_RE.test(tokens[tokens.length - 1])) {
+        tokens[tokens.length - 1] += ch;
+      } else {
+        currentLatin += ch;
+      }
+      continue;
+    }
+    if (TRAILING_PUNCT_RE.test(ch)) {
+      if (currentLatin) {
+        currentLatin += ch;
+        flushLatin();
+      } else if (tokens.length > 0) {
+        tokens[tokens.length - 1] += ch;
+      } else {
+        pendingPrefix += ch;
+      }
+      continue;
+    }
+    if (CJK_CHAR_RE.test(ch)) {
+      flushLatin();
+      tokens.push(pendingPrefix + ch);
+      pendingPrefix = "";
+      continue;
+    }
+    currentLatin += ch;
+  }
+
+  flushLatin();
+  if (pendingPrefix) {
+    if (tokens.length > 0) {
+      tokens[tokens.length - 1] += pendingPrefix;
+    } else {
+      tokens.push(pendingPrefix);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Resolve active vocal span `[vocalStart, vocalEnd]` for a sheet line.
+ */
+export function resolveLineVocalSpan(line: SheetLineResponse): {
+  vocalStart: number;
+  vocalEnd: number;
+} {
+  let vocalStart = line.start_sec;
+  let vocalEnd = Math.max(line.start_sec + 0.1, line.end_sec);
+  const notes = line.jianpu_notes ?? [];
+  if (notes.length > 0) {
+    const minStart = Math.min(...notes.map((n) => n.start_sec));
+    const maxEnd = Math.max(...notes.map((n) => n.end_sec));
+    vocalStart = Math.max(line.start_sec, Math.min(line.end_sec, minStart));
+    vocalEnd = Math.max(vocalStart + 0.1, Math.min(line.end_sec, maxEnd));
+  }
+  return { vocalStart, vocalEnd };
+}
+
+/**
+ * Map a lyric line's syllables monotonically onto its timed Jianpu note onsets
+ * (1-to-1 when syllable count == note count; evenly mapped across note onset times otherwise),
+ * falling back to uniform distribution across the active vocal span when no notes exist.
+ */
+export function alignLineSyllablesToNotes(
+  line: SheetLineResponse,
+): TimedSyllable[] {
+  if (line.kind !== "lyric" || !line.text.trim()) return [];
+  const tokens = tokenizeLyricForTimeline(line.text);
+  if (tokens.length === 0) return [];
+
+  const notes = [...(line.jianpu_notes ?? [])].sort(
+    (a, b) => a.start_sec - b.start_sec,
+  );
+  const n = tokens.length;
+  const m = notes.length;
+
+  if (m > 0) {
+    const starts: number[] = [];
+    if (n === m) {
+      for (let i = 0; i < n; i += 1) {
+        starts.push(notes[i].start_sec);
+      }
+    } else if (n < m) {
+      for (let i = 0; i < n; i += 1) {
+        const noteIdx = n === 1 ? 0 : Math.round((i / (n - 1)) * (m - 1));
+        starts.push(notes[noteIdx].start_sec);
+      }
+    } else if (m === 1) {
+      const span = Math.max(0.15, notes[0].end_sec - notes[0].start_sec, line.end_sec - notes[0].start_sec);
+      for (let i = 0; i < n; i += 1) {
+        starts.push(notes[0].start_sec + (i / n) * span);
+      }
+    } else {
+      for (let i = 0; i < n; i += 1) {
+        const pos = (i / (n - 1)) * (m - 1);
+        const lo = Math.floor(pos);
+        const hi = Math.min(m - 1, lo + 1);
+        const frac = pos - lo;
+        const t =
+          notes[lo].start_sec +
+          frac * (notes[hi].start_sec - notes[lo].start_sec);
+        starts.push(t);
+      }
+    }
+
+    const lastEnd = Math.max(
+      starts[n - 1] + 0.12,
+      notes[m - 1].end_sec,
+    );
+
+    return tokens.map((text, idx) => {
+      const startSec = starts[idx];
+      const nextStart = idx + 1 < n ? starts[idx + 1] : lastEnd;
+      const endSec = Math.max(startSec + 0.04, nextStart);
+      return { text, startSec, endSec };
+    });
+  }
+
+  const { vocalStart, vocalEnd } = resolveLineVocalSpan(line);
+  const span = Math.max(0.1, vocalEnd - vocalStart);
+  return tokens.map((text, idx) => ({
+    text,
+    startSec: vocalStart + (idx / n) * span,
+    endSec: vocalStart + ((idx + 1) / n) * span,
+  }));
+}
+
+let measureCanvasCtx: CanvasRenderingContext2D | null | undefined;
+
+function estimateTokenWidthPx(token: string): number {
+  if (typeof document !== "undefined") {
+    if (measureCanvasCtx === undefined) {
+      const canvas = document.createElement("canvas");
+      measureCanvasCtx = canvas.getContext("2d");
+      if (measureCanvasCtx) {
+        measureCanvasCtx.font =
+          '600 15.5px system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+      }
+    }
+    if (measureCanvasCtx) {
+      const pad = token.endsWith("-") ? 2 : 5;
+      return Math.ceil(measureCanvasCtx.measureText(token).width) + pad;
+    }
+  }
+  let px = token.endsWith("-") ? 2 : 5;
+  for (const ch of token) {
+    px += CJK_CHAR_RE.test(ch) ? 16.5 : 9.5;
+  }
+  return Math.ceil(px);
+}
+
+/**
+ * Position timed syllables along `[rowStartSec, rowEndSec]` underneath their target notes
+ * using a two-pass collision-safe solver so adjacent syllables never overlap.
+ */
+export function layoutSyllablesCollisionSafe(
+  syllables: TimedSyllable[],
+  rowStartSec: number,
+  rowEndSec: number,
+  containerWidthPx: number,
+): { placed: PlacedSyllable[]; overflowed: boolean } {
+  const n = syllables.length;
+  if (n === 0) return { placed: [], overflowed: false };
+
+  const rowSpan = Math.max(0.01, rowEndSec - rowStartSec);
+  const safeWidthPx = Math.max(240, containerWidthPx);
+
+  const widthPcts = syllables.map((s) =>
+    Math.min(45, (estimateTokenWidthPx(s.text) / safeWidthPx) * 100),
+  );
+  const totalWidthPct = widthPcts.reduce((acc, w) => acc + w, 0);
+  if (totalWidthPct > 99) {
+    return {
+      placed: syllables.map((s) => ({
+        ...s,
+        leftPct: Math.max(
+          0,
+          Math.min(96, ((s.startSec - rowStartSec) / rowSpan) * 100),
+        ),
+      })),
+      overflowed: true,
+    };
+  }
+
+  const placedPcts = syllables.map((s, idx) => {
+    const rawPct = ((s.startSec - rowStartSec) / rowSpan) * 100;
+    return Math.max(0, Math.min(100 - widthPcts[idx], rawPct));
+  });
+
+  // Forward pass: push overlapping neighbors rightward
+  for (let i = 1; i < n; i += 1) {
+    const minAllowed = placedPcts[i - 1] + widthPcts[i - 1];
+    if (placedPcts[i] < minAllowed) {
+      placedPcts[i] = minAllowed;
+    }
+  }
+
+  // Backward pass: if pushed past 100%, pull rightward-to-leftward within bounds
+  const overflowRight = placedPcts[n - 1] + widthPcts[n - 1] - 100;
+  if (overflowRight > 0) {
+    placedPcts[n - 1] = Math.max(0, 100 - widthPcts[n - 1]);
+    for (let i = n - 2; i >= 0; i -= 1) {
+      const maxAllowed = placedPcts[i + 1] - widthPcts[i];
+      if (placedPcts[i] > maxAllowed) {
+        placedPcts[i] = maxAllowed;
+      }
+    }
+  }
+
+  if (placedPcts[0] < -0.5) {
+    return {
+      placed: syllables.map((s, idx) => ({
+        ...s,
+        leftPct: Math.max(0, Math.min(96, placedPcts[idx])),
+      })),
+      overflowed: true,
+    };
+  }
+
+  return {
+    placed: syllables.map((s, idx) => ({
+      ...s,
+      leftPct: Math.max(0, placedPcts[idx]),
+    })),
+    overflowed: false,
+  };
+}
+
+/**
+ * Compute normalized bar phase `phase` in `[0, barSec)` matching backend barline numbering.
+ */
+export function resolveBarPhase(
+  beatOffsetSec: number | null | undefined,
+  barSec: number,
+): number {
+  const rawPhase =
+    beatOffsetSec !== null &&
+    beatOffsetSec !== undefined &&
+    Number.isFinite(beatOffsetSec)
+      ? beatOffsetSec
+      : 0;
+  let phase = ((rawPhase % barSec) + barSec) % barSec;
+  if (Math.abs(phase - barSec) < 1e-6) {
+    phase = 0;
+  }
+  return phase;
+}
+
+/**
+ * Compute measure bands (even/odd shading), vertical barlines with measure tags,
+ * and quarter-beat ticks inside `[startSec, endSec]`.
+ */
+export function computeMeasureGrid(
+  startSec: number,
+  endSec: number,
+  tempoBpm: number | null | undefined,
+  beatOffsetSec: number | null | undefined,
+  timeSignature: string | null | undefined,
+  existingBarlines?: BarlineResponse[],
+): MeasureGrid {
+  const span = endSec - startSec;
+  if (span <= 0.01) {
+    return { bands: [], barlines: [], beatTicks: [] };
+  }
+
+  if (!tempoBpm || !Number.isFinite(tempoBpm) || tempoBpm <= 0) {
+    const fallbackBars = (existingBarlines ?? []).map((b) => ({
+      barNumber: b.bar_number,
+      timeSec: b.time_sec,
+      pct: Math.max(0, Math.min(100, ((b.time_sec - startSec) / span) * 100)),
+    }));
+    return { bands: [], barlines: fallbackBars, beatTicks: [] };
+  }
+
+  const beatsPerBar = parseBeatsPerBar(timeSignature);
+  const beatSec = 60.0 / tempoBpm;
+  const barSec = beatsPerBar * beatSec;
+  if (!Number.isFinite(barSec) || barSec <= 0.1) {
+    return { bands: [], barlines: [], beatTicks: [] };
+  }
+
+  const phase = resolveBarPhase(beatOffsetSec, barSec);
+
+  // Measure bands covering every sub-segment in [startSec, endSec]
+  const kBandMin = Math.floor((startSec + 1e-4 - phase) / barSec);
+  const kBandMax = Math.floor((endSec - 1e-4 - phase) / barSec);
+  const bands: MeasureBand[] = [];
+  if (kBandMax >= kBandMin && kBandMax - kBandMin <= 64) {
+    for (let k = kBandMin; k <= kBandMax; k += 1) {
+      const bStart = Math.max(startSec, phase + k * barSec);
+      const bEnd = Math.min(endSec, phase + (k + 1) * barSec);
+      if (bEnd <= bStart + 1e-4) continue;
+      const barNumber = k + 1;
+      bands.push({
+        barNumber,
+        startSec: bStart,
+        endSec: bEnd,
+        leftPct: ((bStart - startSec) / span) * 100,
+        widthPct: ((bEnd - bStart) / span) * 100,
+        isEven: Math.abs(barNumber % 2) === 0,
+      });
+    }
+  }
+
+  // Barlines falling inside [startSec, endSec]
+  const kLineMin = Math.ceil((startSec - 1e-4 - phase) / barSec);
+  const kLineMax = Math.floor((endSec + 1e-4 - phase) / barSec);
+  const barlines: MeasureBarline[] = [];
+  if (kLineMax >= kLineMin && kLineMax - kLineMin <= 64) {
+    for (let k = kLineMin; k <= kLineMax; k += 1) {
+      const t = phase + k * barSec;
+      if (t < startSec - 1e-4 || t > endSec + 1e-4) continue;
+      barlines.push({
+        barNumber: k + 1,
+        timeSec: t,
+        pct: Math.max(0, Math.min(100, ((t - startSec) / span) * 100)),
+      });
+    }
+  }
+
+  // Quarter-beat ticks strictly inside (startSec, endSec) excluding barlines
+  const beatTicks: number[] = [];
+  if (beatSec > 0.15) {
+    const bMin = Math.ceil((startSec + 1e-4 - phase) / beatSec);
+    const bMax = Math.floor((endSec - 1e-4 - phase) / beatSec);
+    if (bMax >= bMin && bMax - bMin <= 128) {
+      for (let b = bMin; b <= bMax; b += 1) {
+        if (((b % beatsPerBar) + beatsPerBar) % beatsPerBar === 0) continue;
+        const t = phase + b * beatSec;
+        if (t > startSec + 1e-4 && t < endSec - 1e-4) {
+          beatTicks.push(t);
+        }
+      }
+    }
+  }
+
+  return { bands, barlines, beatTicks };
+}
+
+/**
+ * Build uniform equal-duration measure rows (`barsPerRow` measures per row)
+ * so playhead velocity is 100% constant and barlines align vertically across the song.
+ */
+export function buildMeasureLockedRows(
+  sheet: AlignedChordSheetResponse,
+  barsPerRow: 2 | 4,
+): MeasureRow[] {
+  const tempoBpm = sheet.tempo_bpm;
+  if (!tempoBpm || !Number.isFinite(tempoBpm) || tempoBpm <= 0 || sheet.lines.length === 0) {
+    return [];
+  }
+
+  const beatsPerBar = parseBeatsPerBar(sheet.time_signature);
+  const beatSec = 60.0 / tempoBpm;
+  const barSec = beatsPerBar * beatSec;
+  if (!Number.isFinite(barSec) || barSec <= 0.1) return [];
+
+  const phase = resolveBarPhase(sheet.beat_offset_sec, barSec);
+  const rawBeatOffset =
+    sheet.beat_offset_sec !== null &&
+    sheet.beat_offset_sec !== undefined &&
+    Number.isFinite(sheet.beat_offset_sec)
+      ? sheet.beat_offset_sec
+      : phase;
+
+  // 1. Collect & deduplicate chords
+  const rawChords: InlineChordResponse[] = [];
+  for (const line of sheet.lines) {
+    for (const ic of line.chords) {
+      if (!ic.chord || ic.chord === "N") continue;
+      rawChords.push(ic);
+    }
+  }
+  rawChords.sort((a, b) => a.timestamp_sec - b.timestamp_sec);
+  const dedupChords: InlineChordResponse[] = [];
+  for (const ic of rawChords) {
+    const prev = dedupChords[dedupChords.length - 1];
+    if (prev && Math.abs(ic.timestamp_sec - prev.timestamp_sec) < 0.05) {
+      if (ic.chord !== prev.chord) {
+        dedupChords[dedupChords.length - 1] = ic;
+      }
+      continue;
+    }
+    dedupChords.push(ic);
+  }
+
+  // 2. Collect & deduplicate Jianpu notes
+  const rawNotes: JianpuNoteResponse[] = [];
+  for (const line of sheet.lines) {
+    for (const note of line.jianpu_notes ?? []) {
+      rawNotes.push(note);
+    }
+  }
+  rawNotes.sort((a, b) => a.start_sec - b.start_sec);
+  const dedupNotes: JianpuNoteResponse[] = [];
+  for (const note of rawNotes) {
+    const prev = dedupNotes[dedupNotes.length - 1];
+    if (
+      prev &&
+      Math.abs(note.start_sec - prev.start_sec) < 0.02 &&
+      note.midi === prev.midi
+    ) {
+      continue;
+    }
+    dedupNotes.push(note);
+  }
+
+  // 3. Resolve all lyric syllables with note-snapped timestamps
+  const allSyllables: TimedSyllable[] = [];
+  for (const line of sheet.lines) {
+    allSyllables.push(...alignLineSyllablesToNotes(line));
+  }
+  allSyllables.sort((a, b) => a.startSec - b.startSec);
+
+  // 4. Collect section labels anchored at line start_sec
+  const sectionLabels: { timeSec: number; text: string; kind: "lyric" | "instrumental" }[] = [];
+  for (const line of sheet.lines) {
+    if (line.label || line.kind === "instrumental") {
+      sectionLabels.push({
+        timeSec: line.start_sec,
+        text: line.label || "Instrumental",
+        kind: line.kind,
+      });
+    }
+  }
+
+  // 5. Determine bar range including pickup bar M0 if chords/notes start > 0.25s before beat_offset_sec
+  const chordNoteStarts: number[] = [];
+  if (dedupChords.length > 0) chordNoteStarts.push(dedupChords[0].timestamp_sec);
+  if (dedupNotes.length > 0) chordNoteStarts.push(dedupNotes[0].start_sec);
+  const earliestEventSec =
+    chordNoteStarts.length > 0 ? Math.min(...chordNoteStarts) : phase;
+  const pickupAnchor = Math.min(phase, rawBeatOffset);
+  const hasPickup = earliestEventSec < pickupAnchor - 0.25;
+  const firstBarK = hasPickup ? -1 : 0;
+
+  const lastContentSec = Math.max(
+    ...sheet.lines.map((l) => l.end_sec),
+    dedupNotes.length > 0 ? dedupNotes[dedupNotes.length - 1].end_sec : 0,
+    dedupChords.length > 0 ? dedupChords[dedupChords.length - 1].timestamp_sec + barSec : 0,
+  );
+  const lastBarK = Math.max(
+    firstBarK,
+    Math.ceil((lastContentSec - phase - 1e-4) / barSec) - 1,
+  );
+
+  const chordSegments = dedupChords.map((ic, idx) => {
+    const startSec = ic.timestamp_sec;
+    const endSec =
+      idx + 1 < dedupChords.length
+        ? Math.max(startSec + 0.12, dedupChords[idx + 1].timestamp_sec)
+        : Math.max(startSec + barSec, lastContentSec);
+    return { ic, startSec, endSec };
+  });
+
+  const rowDuration = barsPerRow * barSec;
+  const rows: MeasureRow[] = [];
+
+  for (let k = firstBarK, rowIndex = 0; k <= lastBarK; k += barsPerRow, rowIndex += 1) {
+    const rowStartSec = phase + k * barSec;
+    const rowEndSec = rowStartSec + rowDuration;
+
+    const rowChords: MeasureChordBlock[] = [];
+    for (const seg of chordSegments) {
+      if (seg.endSec <= rowStartSec + 0.02 || seg.startSec >= rowEndSec - 0.02) {
+        continue;
+      }
+      const clampedStart = Math.max(rowStartSec, seg.startSec);
+      const clampedEnd = Math.min(rowEndSec, seg.endSec);
+      if (clampedEnd <= clampedStart + 0.02) continue;
+      rowChords.push({
+        ic: seg.ic,
+        startSec: clampedStart,
+        endSec: clampedEnd,
+        leftPct: ((clampedStart - rowStartSec) / rowDuration) * 100,
+        widthPct: ((clampedEnd - clampedStart) / rowDuration) * 100,
+        isContinuation: seg.startSec < rowStartSec - 0.02,
+      });
+    }
+
+    const rowNotes: JianpuNoteResponse[] = [];
+    for (const note of dedupNotes) {
+      if (note.start_sec >= rowStartSec - 0.02 && note.start_sec < rowEndSec - 0.02) {
+        const clampedStart = Math.max(rowStartSec, note.start_sec);
+        const clampedEnd = Math.min(
+          rowEndSec,
+          Math.max(clampedStart + 0.04, note.end_sec),
+        );
+        rowNotes.push({
+          ...note,
+          start_sec: clampedStart,
+          end_sec: clampedEnd,
+        });
+      }
+    }
+
+    const rowSyllables = allSyllables.filter(
+      (s) => s.startSec >= rowStartSec - 0.02 && s.startSec < rowEndSec - 0.02,
+    );
+
+    const rowLabels: { text: string; kind: "lyric" | "instrumental" }[] = [];
+    for (const lbl of sectionLabels) {
+      const inRow =
+        rowIndex === 0
+          ? lbl.timeSec < rowEndSec - 0.02
+          : lbl.timeSec >= rowStartSec - 0.02 && lbl.timeSec < rowEndSec - 0.02;
+      if (inRow) {
+        const alreadyAdded = rowLabels.some(
+          (existing) => existing.text === lbl.text && existing.kind === lbl.kind,
+        );
+        if (!alreadyAdded) {
+          rowLabels.push({ text: lbl.text, kind: lbl.kind });
+        }
+      }
+    }
+
+    rows.push({
+      rowIndex,
+      startSec: rowStartSec,
+      endSec: rowEndSec,
+      firstBarNumber: k + 1,
+      lastBarNumber: k + barsPerRow,
+      labels: rowLabels,
+      chords: rowChords,
+      jianpuNotes: rowNotes,
+      syllables: rowSyllables,
+    });
+  }
+
+  return rows;
+}
