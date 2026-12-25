@@ -5,7 +5,6 @@ import {
   Minus,
   Plus,
   RotateCcw,
-  Sparkles,
   Wand2,
 } from "lucide-react";
 import type {
@@ -18,7 +17,6 @@ import {
   formatJobStageLabel,
   formatKeySignatureBadge,
   getSelectableKeysForOriginal,
-  getSongAsset,
   toCanonicalKeyOption,
 } from "../utils/musicTheory";
 
@@ -50,8 +48,6 @@ export function KeyBusBar({
   onChangeCapo,
   onOpenVocalAlign,
   extractJob,
-  extracting,
-  onTriggerExtractVocals,
 }: KeyBusBarProps) {
   const keySelectId = useId();
 
@@ -64,11 +60,6 @@ export function KeyBusBar({
   const selectableKeys = getSelectableKeysForOriginal(originalKey);
   const keySigText = formatKeySignatureBadge(sheet?.key_signature);
 
-  const isAudioReady =
-    songDetail.source_type === "audio" && songDetail.status === "ready";
-  const hasMelody = Boolean(getSongAsset(songDetail, "melody_notes_json"));
-  const hasVocals = Boolean(getSongAsset(songDetail, "stem_vocals"));
-  const needsVocalExtract = isAudioReady && (!hasMelody || !hasVocals);
   const isJobRunning =
     extractJob &&
     (extractJob.status === "queued" || extractJob.status === "running");
@@ -246,19 +237,6 @@ export function KeyBusBar({
             <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
             唱一句定调
           </button>
-
-          {/* On-demand Extract Vocals & Jianpu */}
-          {needsVocalExtract && !isJobRunning && (
-            <button
-              type="button"
-              disabled={extracting}
-              onClick={onTriggerExtractVocals}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-burgundy px-2.5 py-1.5 text-xs font-medium text-white hover:bg-burgundy-hover disabled:opacity-50 transition-colors shadow-2xs"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              {extracting ? "提交中…" : "提取人声与简谱"}
-            </button>
-          )}
         </div>
       </div>
 

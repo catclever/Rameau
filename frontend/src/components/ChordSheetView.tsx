@@ -3,6 +3,7 @@ import {
   Download,
   Edit3,
   Eye,
+  Loader2,
   Music2,
   ScrollText,
   Sparkles,
@@ -15,10 +16,11 @@ import {
 import type {
   AlignedChordSheetResponse,
   InlineChordResponse,
+  JobResponse,
   SheetFormat,
   SheetLineResponse,
 } from "../api/types";
-import { formatDuration } from "../utils/musicTheory";
+import { formatDuration, formatJobStageLabel } from "../utils/musicTheory";
 import { ChordVoicingPopover, type VoicingTab } from "./ChordVoicingPopover";
 
 interface ChordSheetViewProps {
@@ -36,6 +38,9 @@ interface ChordSheetViewProps {
   onSeek: (sec: number) => void;
   onLyricsUpdated: () => Promise<void>;
   onAnnounce: (msg: string) => void;
+  extractJob?: JobResponse | null;
+  extracting?: boolean;
+  onTriggerExtractVocals?: () => void;
 }
 
 const JIANPU_TOKEN_RE = /^([#b]?)([1-7])('+|,+)?([._=])?$/;
@@ -113,6 +118,9 @@ export function ChordSheetView({
   onSeek,
   onLyricsUpdated,
   onAnnounce,
+  extractJob = null,
+  extracting = false,
+  onTriggerExtractVocals,
 }: ChordSheetViewProps) {
   const [showChords, setShowChords] = useState(true);
   const [showJianpu, setShowJianpu] = useState(true);
@@ -550,41 +558,140 @@ export function ChordSheetView({
             图层:
           </span>
 
-          {[
-            {
-              label: "和弦",
-              checked: showChords,
-              toggle: () => setShowChords((v) => !v),
-              disabled: false,
-            },
-            {
-              label: "简谱",
-              checked: showJianpu,
-              toggle: () => setShowJianpu((v) => !v),
-              disabled: !sheet.has_jianpu,
-            },
-            {
-              label: "歌词",
-              checked: showLyrics,
-              toggle: () => setShowLyrics((v) => !v),
-              disabled: !sheet.has_lyrics,
-            },
-          ].map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              aria-pressed={item.checked}
-              disabled={item.disabled}
-              onClick={item.toggle}
-              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
-                item.checked && !item.disabled
-                  ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
+          {/* Chord toggle */}
+          <button
+            type="button"
+            aria-pressed={showChords}
+            onClick={() => setShowChords((v) => !v)}
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+              showChords
+                ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
+                : "border-stone bg-paper text-muted hover:text-ink"
+            }`}
+          >
+            和弦
+          </button>
+
+          {/* Jianpu toggle (hover popover + click to extract when missing on audio songs) */}
+          {(() => {
+            const isExtractRunning =
+              extractJob &&
+              (extractJob.status === "queued" || extractJob.status === "running");
+            const canExtractInline =
+              isAudioSong && !sheet.has_jianpu && Boolean(onTriggerExtractVocals);
+
+            if (!canExtractInline) {
+              return (
+                <button
+                  type="button"
+                  aria-pressed={showJianpu}
+                  disabled={!sheet.has_jianpu}
+                  onClick={() => setShowJianpu((v) => !v)}
+                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                    showJianpu && sheet.has_jianpu
+                      ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
+                      : "border-stone bg-paper text-muted hover:text-ink"
+                  }`}
+                >
+                  简谱
+                </button>
+              );
+            }
+
+            return (
+              <div className="relative group">
+                <button
+                  type="button"
+                  disabled={Boolean(extracting || isExtractRunning)}
+                  onClick={() => onTriggerExtractVocals?.()}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                    isExtractRunning || extracting
+                      ? "border-burgundy/40 bg-burgundy-tint text-burgundy cursor-wait"
+                      : "border-dashed border-burgundy/55 bg-paper text-burgundy hover:bg-burgundy-tint"
+                  }`}
+                >
+                  {isExtractRunning || extracting ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span className="tabular-nums">
+                        简谱 {isExtractRunning ? `${extractJob.progress}%` : "…"}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3 w-3" aria-hidden="true" />
+                      <span>简谱 · 提取</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Hover / focus floating popover (pt-2 keeps hover bridge continuous) */}
+                <div
+                  className="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full z-30 pt-2 w-64"
+                >
+                  <div className="rounded-xl border border-stone bg-surface p-3 shadow-lg">
+                  {isExtractRunning ? (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-burgundy">
+                        正在提取人声与简谱…
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        {formatJobStageLabel(extractJob.stage)}
+                      </p>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
+                        <div
+                          className="h-full bg-burgundy transition-all duration-300"
+                          style={{ width: `${extractJob.progress}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-ink">
+                        尚未提取主旋律简谱
+                      </p>
+                      <p className="text-[11px] leading-relaxed text-muted">
+                        极速入库仅生成和弦与歌词。点击立即在后台分离人声并提取首调简谱，同时解锁「纯伴奏 / 纯人声」音轨。
+                      </p>
+                      <button
+                        type="button"
+                        disabled={extracting}
+                        onClick={() => onTriggerExtractVocals?.()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-burgundy px-2.5 py-1.5 text-xs font-medium text-white hover:bg-burgundy-hover disabled:opacity-50 transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        {extracting ? "提交中…" : "提取人声与简谱"}
+                      </button>
+                    </div>
+                  )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Lyrics toggle (clicking opens LRC dialog when empty) */}
+          <button
+            type="button"
+            aria-pressed={sheet.has_lyrics ? showLyrics : undefined}
+            onClick={() => {
+              if (!sheet.has_lyrics) {
+                lrcDialogRef.current?.showModal();
+              } else {
+                setShowLyrics((v) => !v);
+              }
+            }}
+            title={sheet.has_lyrics ? "显示/隐藏歌词" : "点击补录 LRC 歌词"}
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+              sheet.has_lyrics && showLyrics
+                ? "border-burgundy/40 bg-burgundy-tint text-burgundy"
+                : !sheet.has_lyrics
+                  ? "border-dashed border-stone bg-paper text-muted hover:border-burgundy/45 hover:text-burgundy"
                   : "border-stone bg-paper text-muted hover:text-ink"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+            }`}
+          >
+            {sheet.has_lyrics ? "歌词" : "歌词 · 补录"}
+          </button>
 
           {isAudioSong && (
             <button

@@ -487,6 +487,9 @@ export function App() {
               onSeek={handleSeek}
               onLyricsUpdated={handleLyricsUpdated}
               onAnnounce={announce}
+              extractJob={currentSongJob}
+              extracting={extractingSongId === songDetail.id}
+              onTriggerExtractVocals={handleTriggerExtractVocals}
             />
           )}
         </main>
