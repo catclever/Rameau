@@ -427,7 +427,7 @@ def _split_segment_at_rms_valleys(
     min_seg_dur = 0.34
     min_side_dur = 0.14
     max_valley_to_left_peak = 0.60
-    min_right_peak_to_valley = 1.12
+    min_right_peak_to_valley = 1.18
 
     result: list[list[int]] = []
     split_times: list[float] = []
@@ -803,22 +803,27 @@ def _absorb_clean_ornaments(
     return notes
 
 
-def _has_rms_valley_at_boundary(
-    prev_start: float,
-    prev_end: float,
-    cur_start: float,
-    cur_end: float,
+def _is_rearticulated_same_midi(
+    prev: tuple[float, float, int, float, float],
+    cur: tuple[float, float, int, float, float],
     times: Any | None,
     local_rms: Any | None,
 ) -> bool:
-    """Return True if vocal RMS dips sharply at the junction between two notes and rebounds."""
+    """Detect two separately articulated syllables that rounded to the same MIDI integer.
+
+    Requires BOTH a noticeable continuous pitch re-intonation (>=0.65st between raw_midi
+    medians) AND a genuine vocal RMS valley (<=60% of prev peak with >=1.15x rebound)
+    near the syllable junction, so steady sustained/vibrato vowels still merge cleanly.
+    """
+    if abs(cur[3] - prev[3]) < 0.65:
+        return False
     if times is None or local_rms is None or len(times) == 0:
         return False
     np = _import_numpy()
-    junc = 0.5 * (prev_end + cur_start)
-    prev_mask = (times >= prev_start) & (times <= prev_end)
-    cur_mask = (times >= cur_start) & (times <= cur_end)
-    junc_mask = (times >= junc - 0.04) & (times <= junc + 0.04)
+    junc = 0.5 * (prev[1] + cur[0])
+    prev_mask = (times >= prev[0]) & (times <= prev[1])
+    cur_mask = (times >= cur[0]) & (times <= cur[1])
+    junc_mask = (times >= junc - 0.12) & (times <= junc + 0.06)
     if not (bool(np.any(prev_mask)) and bool(np.any(cur_mask)) and bool(np.any(junc_mask))):
         return False
     prev_peak = float(np.max(local_rms[prev_mask]))
@@ -826,7 +831,7 @@ def _has_rms_valley_at_boundary(
     junc_min = float(np.min(local_rms[junc_mask]))
     if prev_peak <= 1e-6 or junc_min <= 1e-6:
         return False
-    return junc_min <= 0.65 * prev_peak and cur_peak >= 1.12 * junc_min
+    return junc_min <= 0.60 * prev_peak and cur_peak >= 1.15 * junc_min
 
 
 def _merge_same_pitch_micro_gaps(
@@ -836,7 +841,7 @@ def _merge_same_pitch_micro_gaps(
     times: Any | None = None,
     local_rms: Any | None = None,
 ) -> list[tuple[float, float, int, float, float]]:
-    """Merge adjacent identical-MIDI notes separated by <=0.08s gap without a strong onset or RMS dip."""
+    """Merge adjacent identical-MIDI notes separated by <=0.08s gap without a strong onset."""
     if len(raw_notes) < 2:
         return raw_notes
 
@@ -848,9 +853,7 @@ def _merge_same_pitch_micro_gaps(
             cur[2] == prev[2]
             and gap_sec <= _SAME_PITCH_MERGE_MAX_GAP_SEC + 1e-4
             and not _has_onset_near(onset_times, prev[1] - 0.04, cur[0] + 0.06)
-            and not _has_rms_valley_at_boundary(
-                prev[0], prev[1], cur[0], cur[1], times, local_rms
-            )
+            and not _is_rearticulated_same_midi(prev, cur, times, local_rms)
         ):
             d1 = max(0.01, prev[1] - prev[0])
             d2 = max(0.01, cur[1] - cur[0])
