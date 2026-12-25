@@ -408,6 +408,89 @@ def _split_segment_at_onsets(
     return result
 
 
+def _split_segment_at_rms_valleys(
+    seg_indices: list[int],
+    times: Any,
+    hop_sec: float,
+    local_rms: Any | None,
+) -> tuple[list[list[int]], list[float]]:
+    """Split a sustained same-pitch segment (>=0.34s) at deep vocal syllable RMS valleys.
+
+    Smooth sonorant repeated syllables on the same pitch (e.g. "can you" on G3-G3) often
+    lack a sharp percussive spectral onset, but exhibit a clear amplitude dip (<=60% of
+    the preceding syllable peak) followed by a distinct vowel rebound (>=1.18x the valley).
+    """
+    if local_rms is None or len(seg_indices) < 6:
+        return [seg_indices], []
+
+    np = _import_numpy()
+    min_seg_dur = 0.34
+    min_side_dur = 0.14
+    max_valley_to_left_peak = 0.60
+    min_right_peak_to_valley = 1.18
+
+    result: list[list[int]] = []
+    split_times: list[float] = []
+    pending = seg_indices
+
+    while len(pending) >= 6:
+        seg_start = float(times[pending[0]])
+        seg_end = float(times[pending[-1]]) + hop_sec
+        if (seg_end - seg_start) < min_seg_dur:
+            result.append(pending)
+            break
+
+        seg_t = np.asarray(times[pending], dtype=np.float64)
+        seg_r = np.asarray(local_rms[pending], dtype=np.float64)
+        if not bool(np.all(np.isfinite(seg_r))):
+            result.append(pending)
+            break
+
+        # Light 3-frame moving average to ignore single-frame jitter.
+        if seg_r.size >= 5:
+            kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+            smooth_r = np.convolve(np.pad(seg_r, (1, 1), mode="edge"), kernel, mode="valid")
+        else:
+            smooth_r = seg_r
+
+        best_pos: int | None = None
+        best_depth = 0.0
+        for pos in range(2, len(pending) - 2):
+            t_cur = float(seg_t[pos])
+            if (t_cur - seg_start) < min_side_dur or (seg_end - t_cur) < min_side_dur:
+                continue
+            v = float(smooth_r[pos])
+            if v <= 1e-6:
+                continue
+            # Local minimum check within +-2 frames.
+            if v > float(smooth_r[pos - 1]) or v > float(smooth_r[pos + 1]):
+                continue
+            left_peak = float(np.max(smooth_r[:pos]))
+            right_peak = float(np.max(smooth_r[pos + 1 :]))
+            if (
+                left_peak > 1e-6
+                and v <= (max_valley_to_left_peak * left_peak)
+                and right_peak >= (min_right_peak_to_valley * v)
+            ):
+                depth = (left_peak - v) / left_peak
+                if depth > best_depth:
+                    best_depth = depth
+                    best_pos = pos
+
+        if best_pos is None:
+            result.append(pending)
+            break
+
+        split_times.append(float(seg_t[best_pos]))
+        result.append(pending[:best_pos])
+        pending = pending[best_pos:]
+    else:
+        if pending:
+            result.append(pending)
+
+    return result, split_times
+
+
 def _is_stable_pitch_divergence(
     voiced_indices: Any,
     v_pos: int,
@@ -837,6 +920,8 @@ def segment_pitch_contour(
     voiced_mask = np.isfinite(times) & np.isfinite(freqs) & (freqs > 0.0)
 
     # Relative vocal RMS energy gate when audio_path is readable (silences intro/interlude bleed).
+    local_rms: Any | None = None
+    p90_rms: float | None = None
     if rms_vals is not None and rms_times is not None and rms_vals.size > 0:
         finite_time_mask = np.isfinite(times)
         local_rms = np.zeros(n_frames, dtype=np.float32)
@@ -950,32 +1035,69 @@ def segment_pitch_contour(
     )
 
     refined_segments: list[list[int]] = []
+    rms_valley_splits: list[float] = []
     for seg in candidate_segments:
-        refined_segments.extend(_split_segment_at_onsets(seg, times, hop_sec, onset_times))
+        onset_parts = _split_segment_at_onsets(seg, times, hop_sec, onset_times)
+        for part in onset_parts:
+            valley_parts, v_splits = _split_segment_at_rms_valleys(
+                part, times, hop_sec, local_rms
+            )
+            refined_segments.extend(valley_parts)
+            rms_valley_splits.extend(v_splits)
 
-    # 4. Filter micro-glitches (< effective_min_note_sec) and compute per-note median pitch.
+    # 4. Filter micro-glitches (< effective_min_note_sec), rescuing loud, high-confidence,
+    #    gap-isolated staccato syllables (e.g. "What" with crisp /t/ stop >= 0.07s).
     raw_notes: list[tuple[float, float, int, float, float]] = []
-    for seg in refined_segments:
-        start_sec = float(times[seg[0]])
-        end_sec = float(times[seg[-1]]) + hop_sec
-        if (end_sec - start_sec) < effective_min_note_sec:
-            continue
+    seg_bounds = [
+        (float(times[s[0]]), float(times[s[-1]]) + hop_sec) for s in refined_segments
+    ]
+    for seg_i, seg in enumerate(refined_segments):
+        start_sec, end_sec = seg_bounds[seg_i]
+        dur_sec = end_sec - start_sec
 
-        seg_midi = midi_track[seg]
         seg_conf_raw = confs[seg]
         seg_conf = np.clip(
             np.where(np.isfinite(seg_conf_raw), seg_conf_raw, 0.0),
             0.0,
             1.0,
         )
+        conf_val = float(np.median(seg_conf))
+
+        if dur_sec < effective_min_note_sec:
+            keep_staccato = False
+            if (
+                detail_level == "clean"
+                and dur_sec >= 0.07
+                and conf_val >= 0.70
+                and local_rms is not None
+                and p90_rms is not None
+                and p90_rms > 1e-6
+            ):
+                seg_peak_rms = float(np.max(local_rms[seg]))
+                gap_prev = (
+                    (start_sec - seg_bounds[seg_i - 1][1]) if seg_i > 0 else 1.0
+                )
+                gap_next = (
+                    (seg_bounds[seg_i + 1][0] - end_sec)
+                    if seg_i + 1 < len(seg_bounds)
+                    else 1.0
+                )
+                if seg_peak_rms >= 0.40 * p90_rms and (gap_prev >= 0.05 or gap_next >= 0.05):
+                    keep_staccato = True
+            if not keep_staccato:
+                continue
+
+        seg_midi = midi_track[seg]
         raw_midi = float(np.median(seg_midi))
         midi_int = round(raw_midi)
-        conf_val = float(np.median(seg_conf))
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 
     if detail_level == "clean":
         raw_notes = _absorb_clean_ornaments(raw_notes)
-        raw_notes = _merge_same_pitch_micro_gaps(raw_notes, onset_times)
+        merge_guard_onsets = (
+            sorted(onset_times + rms_valley_splits) if rms_valley_splits else onset_times
+        )
+        raw_notes = _merge_same_pitch_micro_gaps(raw_notes, merge_guard_onsets)
 
     quantized_notes = _quantize_note_grid(
         raw_notes,

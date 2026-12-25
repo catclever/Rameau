@@ -1122,18 +1122,18 @@ export function ChordSheetView({
                       }`}
                     >
                       {renderChordButton(block.ic, `tl-${idx}`, isActive)}
-                      {!block.isContinuation &&
-                        block.ic.texture_label &&
-                        block.widthPct >= 11 && (
-                          <span
-                            title={
-                              block.ic.texture_detail ?? block.ic.texture_label
-                            }
-                            className="min-w-0 truncate rounded border border-burgundy/15 bg-panel/90 px-1 py-[1px] text-[9.5px] font-medium leading-none text-muted"
-                          >
-                            {block.ic.texture_label}
-                          </span>
-                        )}
+                      {block.ic.texture_label && block.widthPct >= 9 && (
+                        <span
+                          title={
+                            block.ic.texture_detail ?? block.ic.texture_label
+                          }
+                          className={`min-w-0 truncate rounded border border-burgundy/15 bg-panel/90 px-1 py-[1px] text-[9.5px] font-medium leading-none text-muted ${
+                            block.isContinuation ? "opacity-80" : ""
+                          }`}
+                        >
+                          {block.ic.texture_label}
+                        </span>
+                      )}
                     </div>
                   );
                 })}

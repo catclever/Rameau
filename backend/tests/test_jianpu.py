@@ -582,3 +582,54 @@ def test_segment_pitch_contour_coalesces_vocal_vibrato() -> None:
     assert len(res.notes) == 1, f"Expected single coalesced vibrato note, got {res.notes}"
     assert res.notes[0].midi == 67
     assert (res.notes[0].end_sec - res.notes[0].start_sec) >= 0.70
+
+
+@pytest.mark.skipif(not _has_audio_stack(), reason="audio extras (librosa/soundfile) not installed")
+def test_segment_pitch_contour_rescues_staccato_and_splits_rms_valley(tmp_path: Path) -> None:
+    """Loud gap-isolated staccato syllables (0.08s) survive clean mode & RMS valleys split repeated notes."""
+    import numpy as np
+
+    sr = 22050
+    dur = 1.20
+    n_samples = int(sr * dur)
+    t_audio = np.arange(n_samples, dtype=np.float64) / sr
+    # Envelope:
+    # - 0.05..0.13s (0.08s): loud staccato G3 ("What") followed by 0.15s silence
+    # - 0.28..0.72s (0.44s): two legato G3 syllables ("can you") with a clear 55% RMS valley at 0.50s
+    env = np.zeros(n_samples, dtype=np.float64)
+    s1, e1 = int(0.05 * sr), int(0.13 * sr)
+    env[s1:e1] = 0.65
+    s2, e2 = int(0.28 * sr), int(0.72 * sr)
+    seg_t = t_audio[s2:e2]
+    # Smooth two-hump envelope peaking at 0.37s and 0.62s with deep dip at 0.50s
+    hump1 = 0.55 * np.exp(-0.5 * ((seg_t - 0.37) / 0.055) ** 2)
+    hump2 = 0.45 * np.exp(-0.5 * ((seg_t - 0.62) / 0.060) ** 2)
+    env[s2:e2] = np.maximum(0.10, hump1 + hump2)
+
+    tone = env * np.sin(2.0 * np.pi * 196.0 * t_audio)  # G3 (MIDI 55)
+    pcm = np.clip(tone * 32767.0, -32768.0, 32767.0).astype("<i2")
+    wav_path = tmp_path / "what_can_you.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    times = np.arange(120, dtype=np.float64) * 0.01
+    freqs = np.where(
+        ((times >= 0.05) & (times < 0.13)) | ((times >= 0.28) & (times < 0.72)),
+        196.0,
+        0.0,
+    )
+    confs = np.where(freqs > 0.0, 0.85, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    res = segment_pitch_contour(
+        contour,
+        audio_path=wav_path,
+        tempo_bpm=112.35,
+        grid_subdivision=16,
+        detail_level="clean",
+    )
+    assert len(res.notes) == 3, f"Expected 3 repeated G3 notes (What / can / you), got {res.notes}"
+    assert [n.midi for n in res.notes] == [55, 55, 55]
