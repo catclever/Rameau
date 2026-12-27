@@ -777,7 +777,9 @@ def _absorb_clean_ornaments(
             prev_n = kept[-1] if kept else None
             next_n = notes[i + 1] if i + 1 < n else None
 
-            # 1. Passing-ornament drop: <0.14s blip smoothly bridging two >=0.18s notes.
+            # 1. Passing-ornament drop: <0.14s legato blip smoothly bridging two >=0.18s notes.
+            #    Tight <=0.04s gap ensures freshly articulated syllables after a real consonant
+            #    silence (e.g. /p/ stop before F4 in "I play piano") are never deleted!
             if prev_n is not None and next_n is not None and cur_dur < 0.14:
                 prev_dur = prev_n[1] - prev_n[0]
                 next_dur = next_n[1] - next_n[0]
@@ -786,8 +788,8 @@ def _absorb_clean_ornaments(
                 if (
                     prev_dur >= 0.18
                     and next_dur >= 0.18
-                    and gap_left <= 0.12
-                    and gap_right <= 0.12
+                    and gap_left <= 0.04
+                    and gap_right <= 0.04
                 ):
                     m_p, m_c, m_n = prev_n[2], cur[2], next_n[2]
                     is_monotonic_step = (
@@ -897,6 +899,51 @@ def _merge_same_pitch_micro_gaps(
     return merged
 
 
+_MAJOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
+
+
+def _resolve_diatonic_scale_pcs(key_name: str | None) -> frozenset[int] | None:
+    """Resolve the 7 diatonic pitch classes for a key name (e.g. 'C Major' -> {0,2,4,5,7,9,11})."""
+    if not key_name or not str(key_name).strip():
+        return None
+    try:
+        from rameau.services.music_theory import parse_key_name
+
+        tonic_pc, mode = parse_key_name(str(key_name))
+    except (ImportError, ValueError):
+        return None
+    intervals = _MINOR_SCALE_INTERVALS if mode == "minor" else _MAJOR_SCALE_INTERVALS
+    return frozenset((tonic_pc + iv) % 12 for iv in intervals)
+
+
+def _snap_midi_to_key_scale(
+    raw_midi: float,
+    scale_pcs: frozenset[int] | None,
+    *,
+    accidental_tol: float = 0.15,
+) -> int:
+    """Round continuous MIDI with gentle magnetic pull toward in-key diatonic scale degrees.
+
+    If `round(raw_midi)` is already in-key, keep it. If it lands on an out-of-key
+    accidental, preserve the accidental ONLY when `abs(raw_midi - nearest) <= accidental_tol`
+    (dead-center intentional chromatic pitch); otherwise snap toward the adjacent in-key
+    scale degree in the direction of `raw_midi - nearest` (eliminating flat-attack scoop
+    artifacts like `63.26 -> #2` instead of `64 = 3` in C Major).
+    """
+    nearest = round(raw_midi)
+    if scale_pcs is None or (nearest % 12) in scale_pcs:
+        return nearest
+    err = raw_midi - float(nearest)
+    if abs(err) <= accidental_tol:
+        return nearest
+    step = 1 if err > 0.0 else -1
+    cand = nearest + step
+    if (cand % 12) in scale_pcs:
+        return cand
+    return nearest
+
+
 def segment_pitch_contour(
     contour: Any,
     *,
@@ -907,6 +954,7 @@ def segment_pitch_contour(
     tempo_bpm: float | None = None,
     grid_subdivision: int = 8,
     detail_level: DetailLevel = "clean",
+    key_name: str | None = None,
 ) -> MelodyQuantizationResult:
     """Segment an `(N, 3)` `[time_sec, f0_hz, confidence]` contour into quantized NoteEvents."""
     if detail_level not in {"clean", "detailed"}:
@@ -1113,6 +1161,7 @@ def segment_pitch_contour(
 
     # 4. Filter micro-glitches (< effective_min_note_sec), rescuing loud, high-confidence,
     #    gap-isolated staccato syllables (e.g. "What" with crisp /t/ stop >= 0.07s).
+    scale_pcs = _resolve_diatonic_scale_pcs(key_name)
     raw_notes: list[tuple[float, float, int, float, float]] = []
     seg_bounds = [
         (float(times[s[0]]), float(times[s[-1]]) + hop_sec) for s in refined_segments
@@ -1170,7 +1219,7 @@ def segment_pitch_contour(
             )
         else:
             raw_midi = float(np.median(seg_midi))
-        midi_int = round(raw_midi)
+        midi_int = _snap_midi_to_key_scale(raw_midi, scale_pcs)
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 
     if detail_level == "clean":

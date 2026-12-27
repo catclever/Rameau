@@ -1248,6 +1248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 pass
 
+        song_key_name = str(song["original_key"]) if song.get("original_key") else None
         try:
             contour = load_pitch_contour(pitch_path)
             quantized = segment_pitch_contour(
@@ -1256,6 +1257,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 tempo_bpm=cached_tempo_bpm,
                 grid_subdivision=16,
                 detail_level=resolved_detail,
+                key_name=song_key_name,
             )
         except EngineNotInstalledError as exc:
             raise HTTPException(
@@ -1285,6 +1287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "start_sec": round(float(note.start_sec), 4),
                     "end_sec": round(float(note.end_sec), 4),
                     "midi": int(note.midi),
+                    "raw_midi": round(float(note.raw_midi), 3),
                     "confidence": round(float(note.confidence), 4),
                     "beats": round(float(note.beats), 4) if note.beats is not None else None,
                     "start_beat": (

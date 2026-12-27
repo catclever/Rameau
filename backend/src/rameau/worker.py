@@ -418,11 +418,18 @@ def _run_vocals_and_melody_pipeline(
 
     context.report_progress("quantize_melody", 85)
     detail_level = "clean"
+    song_detail = get_song_detail(cfg.db_path, song_id)
+    song_key_name = (
+        str(song_detail["original_key"])
+        if song_detail is not None and song_detail.get("original_key")
+        else None
+    )
     quantized = segment_pitch_contour(
         contour,
         audio_path=sep_res.vocals_path,
         grid_subdivision=16,
         detail_level=detail_level,
+        key_name=song_key_name,
     )
     time_signature = "4/4"
     melody_payload = {
@@ -436,6 +443,7 @@ def _run_vocals_and_melody_pipeline(
                 "start_sec": round(float(note.start_sec), 4),
                 "end_sec": round(float(note.end_sec), 4),
                 "midi": int(note.midi),
+                "raw_midi": round(float(note.raw_midi), 3),
                 "confidence": round(float(note.confidence), 4),
                 "beats": round(float(note.beats), 4) if note.beats is not None else None,
                 "start_beat": (

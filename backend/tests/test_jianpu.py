@@ -655,3 +655,33 @@ def test_segment_pitch_contour_rescues_staccato_and_splits_rms_valley(tmp_path: 
     )
     assert len(res.notes) == 3, f"Expected 3 repeated G3 notes (What / can / you), got {res.notes}"
     assert [n.midi for n in res.notes] == [55, 55, 55]
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_segment_pitch_contour_key_scale_snap_and_consonant_gap_preservation() -> None:
+    """Diatonic Scale Snap fixes flat-scoop accidentals while keeping centered chromatics & articulated steps."""
+    import numpy as np
+
+    # 3 notes in C Major separated by 0.10s gaps:
+    # - 0.00..0.28s: 66.22 (flat-scoop G4 -> snaps to 67 = 5)
+    # - 0.38..0.50s: 65.00 (0.12s articulated F4 after 0.10s gap -> must NOT be absorbed as ornament!)
+    # - 0.60..0.90s: 63.26 (flat-scoop E4 -> snaps to 64 = 3)
+    # - 1.00..1.30s: 66.04 (dead-center intentional F#4 within +-0.15st -> stays 66 = #4!)
+    times = np.arange(135, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(135, dtype=np.float64)
+    midi_vals[0:28] = 66.22
+    midi_vals[38:50] = 65.00
+    midi_vals[60:90] = 63.26
+    midi_vals[100:130] = 66.04
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    confs = np.where(midi_vals > 0.0, 0.88, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    res = segment_pitch_contour(
+        contour,
+        tempo_bpm=112.35,
+        grid_subdivision=16,
+        detail_level="clean",
+        key_name="C Major",
+    )
+    assert [n.midi for n in res.notes] == [67, 65, 64, 66]

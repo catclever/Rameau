@@ -260,7 +260,7 @@ export function estimateTokenSyllableCount(token: string): number {
     return Math.max(1, cjkCount);
   }
   const letters = cleaned.toLowerCase().replace(/[^a-z]/g, "");
-  if (letters.length <= 3) return 1;
+  if (letters.length <= 2) return 1;
 
   // Count vowel groups (a, e, i, o, u, y)
   let base = letters;

@@ -190,6 +190,7 @@ def _install_fake_audio_engines(
         tempo_bpm: float | None = None,
         grid_subdivision: int = 16,
         detail_level: str = "clean",
+        key_name: str | None = None,
     ) -> MelodyQuantizationResult:
         del contour
         recorded["quantize_calls"].append(
@@ -198,6 +199,7 @@ def _install_fake_audio_engines(
                 "tempo_bpm": tempo_bpm,
                 "grid_subdivision": grid_subdivision,
                 "detail_level": detail_level,
+                "key_name": key_name,
             }
         )
         notes = [
@@ -388,6 +390,7 @@ def test_worker_analyze_audio_chains_vocals_and_payload_lrc(
         "start_sec",
         "end_sec",
         "midi",
+        "raw_midi",
         "confidence",
         "beats",
         "start_beat",
