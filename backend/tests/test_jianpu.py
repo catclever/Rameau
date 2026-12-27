@@ -666,16 +666,16 @@ def test_segment_pitch_contour_key_scale_snap_and_consonant_gap_preservation() -
     import numpy as np
 
     # 4 notes in C Major separated by 0.10s gaps:
-    # - 0.00..0.28s: 66.26 (flat-scoop G4 outside +-0.22st tol -> snaps to 67 = 5)
+    # - 0.00..0.28s: 66.26 (flat-scoop G4 outside +-0.18st tol -> snaps to 67 = 5)
     # - 0.38..0.50s: 65.00 (0.12s articulated F4 after 0.10s gap -> must NOT be absorbed as ornament!)
     # - 0.60..0.90s: 63.26 (flat-scoop E4 -> snaps to 64 = 3)
-    # - 1.00..1.30s: 66.20 (centered intentional F#4 within +-0.22st -> stays 66 = #4!)
+    # - 1.00..1.30s: 66.15 (centered intentional F#4 within +-0.18st -> stays 66 = #4!)
     times = np.arange(135, dtype=np.float64) * 0.01
     midi_vals = np.zeros(135, dtype=np.float64)
     midi_vals[0:28] = 66.26
     midi_vals[38:50] = 65.00
     midi_vals[60:90] = 63.26
-    midi_vals[100:130] = 66.20
+    midi_vals[100:130] = 66.15
     freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
     confs = np.where(midi_vals > 0.0, 0.88, 0.0)
     contour = np.column_stack((times, freqs, confs)).astype(np.float32)
@@ -735,15 +735,18 @@ def test_bpm_adaptive_floor_and_no_silence_noise_harmonic_welding() -> None:
 
 
 def test_snap_midi_to_key_scale_accidental_tol_and_chord_pcs_protection() -> None:
-    """Wider 0.22st tol preserves +-22c chromatics, and chord_pcs protects out-of-key chord tones."""
+    """0.18st tol preserves centered +-18c chromatics, snaps >18c drift, and chord_pcs protects chord tones."""
     c_major_pcs = frozenset({0, 2, 4, 5, 7, 9, 11})
+    d_major_pcs = frozenset({2, 4, 6, 7, 9, 11, 1})
     d7_pcs = frozenset({2, 6, 9, 0})  # D, F#, A, C
     c_triad_pcs = frozenset({0, 4, 7})  # C, E, G
 
-    # +/-22c dead-center accidental preserved without chord_pcs
-    assert _snap_midi_to_key_scale(66.20, c_major_pcs) == 66
-    assert _snap_midi_to_key_scale(65.80, c_major_pcs) == 66
-    # Outside 0.22st on non-chord tone snaps to adjacent scale degree
+    # +/-18c dead-center accidental preserved without chord_pcs
+    assert _snap_midi_to_key_scale(66.16, c_major_pcs) == 66
+    assert _snap_midi_to_key_scale(65.84, c_major_pcs) == 66
+    # +20.3c drift toward in-key scale degree (e.g. D Major 65.203 -> 66 = 3) snaps cleanly
+    assert _snap_midi_to_key_scale(65.203, d_major_pcs) == 66
+    # Outside 0.18st on non-chord tone snaps to adjacent scale degree
     assert _snap_midi_to_key_scale(66.30, c_major_pcs, chord_pcs=c_triad_pcs) == 67
     # Genuine chord tone (#4 = F# on D7 in C Major) is preserved even at +0.30st
     assert _snap_midi_to_key_scale(66.30, c_major_pcs, chord_pcs=d7_pcs) == 66
@@ -778,8 +781,8 @@ def test_segment_pitch_contour_respects_timed_chords_for_chord_tone_snap() -> No
 
 
 def test_merge_same_pitch_micro_gaps_preserves_strongly_snapped_onset() -> None:
-    """Do NOT merge adjacent same-MIDI notes when raw_midi differs by > 0.35st."""
-    # Strongly snapped onset (66.22 -> 67) followed by steady 67.0 within 0.04s micro-gap
+    """Preserve strongly snapped onsets while merging contiguous drifting vocal tails & short scoops."""
+    # 1. Strongly snapped onset (66.22 -> 67) followed by steady 67.0 within 0.04s micro-gap -> distinct!
     snapped_onset = (0.00, 0.20, 67, 66.22, 0.90)
     steady_target = (0.24, 0.60, 67, 67.00, 0.92)
     steady_tail = (0.63, 0.90, 67, 66.96, 0.91)
@@ -789,6 +792,26 @@ def test_merge_same_pitch_micro_gaps_preserves_strongly_snapped_onset() -> None:
     assert merged[0][3] == pytest.approx(66.22)
     assert merged[1][0] == pytest.approx(0.24)
     assert merged[1][1] == pytest.approx(0.90)
+
+    # 2. Normal in-key note (70.765 -> 71) followed contiguously by drifting sharp tail (71.557 -> 71)
+    #    must merge into ONE sustained note instead of splitting children's-chorus pitch drift.
+    drifting_a = (15.89, 16.08, 71, 70.765, 0.88)
+    drifting_b = (16.08, 16.18, 71, 71.557, 0.86)
+    merged_drift = _merge_same_pitch_micro_gaps([drifting_a, drifting_b], [])
+    assert len(merged_drift) == 1
+    assert merged_drift[0][0] == pytest.approx(15.89)
+    assert merged_drift[0][1] == pytest.approx(16.18)
+    assert merged_drift[0][2] == 71
+
+    # 3. Contiguous <=0.08s transient scoop fragment right before a >=0.16s neighbor within <=2st
+    #    is absorbed cleanly without touching gap-isolated staccato notes.
+    from rameau.engines.quantizer import _absorb_clean_ornaments
+
+    scoop_frag = (15.82, 15.89, 69, 69.715, 0.82)
+    target_note = (15.89, 16.08, 71, 70.765, 0.88)
+    staccato_note = (15.65, 15.73, 71, 71.337, 0.88)  # 0.09s gap -> isolated, must survive!
+    cleaned = _absorb_clean_ornaments([staccato_note, scoop_frag, target_note])
+    assert [(round(n[0], 2), n[2]) for n in cleaned] == [(15.65, 71), (15.89, 71)]
 
 
 def test_annotate_vocal_jianpu_notes_option_b_style_and_chord_protection() -> None:

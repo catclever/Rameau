@@ -826,23 +826,36 @@ def _absorb_clean_ornaments(
                         i += 1
                         continue
 
-            # 2. Grace-blip absorption: <0.12s blip adjacent to a steady >=0.25s note within <=2st.
+            # 2. Grace-blip & contiguous <=0.08s scoop-fragment absorption.
             if cur_dur < 0.12:
                 absorbed = False
+                is_contiguous_scoop = cur_dur <= 0.08
                 if (
                     prev_n is not None
-                    and (prev_n[1] - prev_n[0]) >= 0.25
-                    and (cur[0] - prev_n[1]) <= 0.06
                     and abs(cur[2] - prev_n[2]) <= 2
+                    and (
+                        ((prev_n[1] - prev_n[0]) >= 0.25 and (cur[0] - prev_n[1]) <= 0.06)
+                        or (
+                            is_contiguous_scoop
+                            and (prev_n[1] - prev_n[0]) >= 0.16
+                            and (cur[0] - prev_n[1]) <= 0.015
+                        )
+                    )
                 ):
                     if cur[2] == prev_n[2]:
                         kept[-1] = (prev_n[0], cur[1], prev_n[2], prev_n[3], prev_n[4])
                     absorbed = True
                 elif (
                     next_n is not None
-                    and (next_n[1] - next_n[0]) >= 0.25
-                    and (next_n[0] - cur[1]) <= 0.06
                     and abs(cur[2] - next_n[2]) <= 2
+                    and (
+                        ((next_n[1] - next_n[0]) >= 0.25 and (next_n[0] - cur[1]) <= 0.06)
+                        or (
+                            is_contiguous_scoop
+                            and (next_n[1] - next_n[0]) >= 0.16
+                            and (next_n[0] - cur[1]) <= 0.015
+                        )
+                    )
                 ):
                     absorbed = True
                 if absorbed:
@@ -904,11 +917,18 @@ def _merge_same_pitch_micro_gaps(
     for cur in raw_notes[1:]:
         prev = merged[-1]
         gap_sec = cur[0] - prev[1]
+        raw_diff = abs(prev[3] - cur[3])
+        # Keep strongly snapped onset notes (e.g. raw_midi=66.22 -> 67) distinct from steady
+        # target neighbors, while allowing contiguous/micro-gap drifting vocal tails (<=0.90st)
+        # on normal in-key notes to merge cleanly.
+        is_strongly_snapped_onset = (
+            abs(prev[3] - prev[2]) >= 0.55 and raw_diff > 0.35
+        )
         if (
             cur[2] == prev[2]
             and gap_sec <= _SAME_PITCH_MERGE_MAX_GAP_SEC + 1e-4
-            # Keep strongly snapped onset notes (e.g. raw_midi=66.22 -> 67) distinct from steady neighbors.
-            and abs(prev[3] - cur[3]) <= 0.35
+            and not is_strongly_snapped_onset
+            and raw_diff <= 0.90
             and not _has_onset_near(onset_times, prev[1] - 0.04, cur[0] + 0.06)
             and not _is_rearticulated_same_midi(prev, cur, times, local_rms)
         ):
@@ -945,7 +965,7 @@ def _snap_midi_to_key_scale(
     raw_midi: float,
     scale_pcs: frozenset[int] | None,
     *,
-    accidental_tol: float = 0.22,
+    accidental_tol: float = 0.18,
     chord_pcs: frozenset[int] | None = None,
 ) -> int:
     """Round continuous MIDI with gentle magnetic pull toward in-key diatonic scale degrees.
@@ -1347,10 +1367,16 @@ def segment_pitch_contour(
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 
     if detail_level == "clean":
-        raw_notes = _absorb_clean_ornaments(raw_notes)
         merge_guard_onsets = (
             sorted(onset_times + rms_valley_splits) if rms_valley_splits else onset_times
         )
+        raw_notes = _merge_same_pitch_micro_gaps(
+            raw_notes,
+            merge_guard_onsets,
+            times=times,
+            local_rms=local_rms,
+        )
+        raw_notes = _absorb_clean_ornaments(raw_notes)
         raw_notes = _merge_same_pitch_micro_gaps(
             raw_notes,
             merge_guard_onsets,
