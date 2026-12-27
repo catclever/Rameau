@@ -170,6 +170,7 @@ function JianpuNoteRibbon({
   note,
   leftPct,
   widthPct,
+  maxWidthPct,
   isCurrent,
   isPast,
   onSeek,
@@ -180,6 +181,7 @@ function JianpuNoteRibbon({
   note: JianpuNoteResponse;
   leftPct: number;
   widthPct: number;
+  maxWidthPct?: number;
   isCurrent: boolean;
   isPast: boolean;
   onSeek: (sec: number) => void;
@@ -225,11 +227,15 @@ function JianpuNoteRibbon({
   const degreeMatch = JIANPU_DEGREE_RE.exec(displayDegree.trim());
   const accidental = degreeMatch?.[1] ?? "";
   const digit = degreeMatch?.[2] ?? displayDegree;
-  // Clip left & right overhangs against the visible [0, 100]% lane bounds so
-  // slightly anticipated pickup notes (leftPct < 0) don't shift right and overlap the next note.
+  // Clip left & right overhangs against the visible [0, 100]% lane bounds AND
+  // optionally cap against the next note's start so adjacent narrow notes never overlap.
   const visibleLeft = Math.max(0, Math.min(leftPct, 97.5));
   const visibleRight = Math.min(100, leftPct + widthPct);
-  const clampedWidth = Math.max(2.6, Math.min(visibleRight - visibleLeft, 100 - visibleLeft));
+  const availWidth = Math.max(0, Math.min(visibleRight - visibleLeft, 100 - visibleLeft));
+  const cappedMax =
+    maxWidthPct !== undefined ? Math.max(1.2, Math.min(100 - visibleLeft, maxWidthPct)) : 100 - visibleLeft;
+  const clampedWidth = Math.min(cappedMax, Math.max(2.6, availWidth));
+  const isNarrow = clampedWidth < 4.5;
   // Low-octave dots sit directly beneath the digit; underline bar(s) sit BELOW the low dots.
   const underlineBottomClass =
     rhythm.underline === 2
@@ -252,7 +258,10 @@ function JianpuNoteRibbon({
         : "↗";
   const showLeftSlideCue =
     (showTargetAsMain || isVocalOnsetDrift) && !isCurrent;
-  const showInlineLeftGlyph = showTargetAsMain || isVocalOnsetDrift;
+  // Never let the inline scoop arrow push the actual Jianpu digit out of narrow ribbons;
+  // on narrow notes (< 5.2%), the amber left border + tooltip carry the cue cleanly.
+  const showInlineLeftGlyph =
+    (showTargetAsMain || isVocalOnsetDrift) && clampedWidth >= 5.2;
   const showNuanceApproachDetail = isVocalStyleApproach && showVocalNuance;
   const hasCentsLabel =
     isVocalOnsetDrift &&
@@ -325,7 +334,9 @@ function JianpuNoteRibbon({
         left: `${visibleLeft}%`,
         width: `${clampedWidth}%`,
       }}
-      className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors ${colorClasses}`}
+      className={`absolute ${topClass} flex items-center rounded-sm font-mono text-xs tabular-nums overflow-hidden transition-colors ${
+        isNarrow ? "justify-center px-0.5 gap-0" : "px-1 gap-0.5 text-left"
+      } ${colorClasses}`}
     >
       {/* Prominent scoop/slide glyph preceding the resolved target note or onset-drift note */}
       {showInlineLeftGlyph && (
@@ -1008,6 +1019,15 @@ export function ChordSheetView({
             {leadJianpuNotes.map((note, idx) => {
               const nLeft = ((note.start_sec - startSec) / rowSpan) * 100;
               const nWidth = ((note.end_sec - note.start_sec) / rowSpan) * 100;
+              const nextNote = leadJianpuNotes[idx + 1];
+              const nextStartLeft = nextNote
+                ? ((nextNote.start_sec - startSec) / rowSpan) * 100
+                : undefined;
+              const visLeft = Math.max(0, Math.min(nLeft, 97.5));
+              const maxW =
+                nextStartLeft !== undefined && nextStartLeft > visLeft
+                  ? Math.max(1.2, nextStartLeft - visLeft - 0.15)
+                  : undefined;
               const isCur =
                 isActive &&
                 currentTime >= note.start_sec &&
@@ -1021,6 +1041,7 @@ export function ChordSheetView({
                   note={note}
                   leftPct={nLeft}
                   widthPct={nWidth}
+                  maxWidthPct={maxW}
                   isCurrent={isCur}
                   isPast={isPast}
                   onSeek={onSeek}
