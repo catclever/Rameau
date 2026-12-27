@@ -247,6 +247,10 @@ export interface JianpuNoteResponse {
   beats: number;
   text_token: string;
   source?: "vocal" | "instrumental" | "fill" | "bass" | null;
+  cents_offset?: number | null;
+  style_tag?: "scoop" | "passing" | "flat_onset" | "sharp_onset" | null;
+  target_degree?: string | null;
+  hint?: string | null;
 }
 
 export interface BarlineResponse {

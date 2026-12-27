@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +192,7 @@ def _install_fake_audio_engines(
         grid_subdivision: int = 16,
         detail_level: str = "clean",
         key_name: str | None = None,
+        timed_chords: Sequence[Any] | None = None,
     ) -> MelodyQuantizationResult:
         del contour
         recorded["quantize_calls"].append(
@@ -200,6 +202,7 @@ def _install_fake_audio_engines(
                 "grid_subdivision": grid_subdivision,
                 "detail_level": detail_level,
                 "key_name": key_name,
+                "timed_chords": timed_chords,
             }
         )
         notes = [

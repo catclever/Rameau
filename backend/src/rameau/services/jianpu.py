@@ -8,11 +8,16 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from rameau.engines.quantizer import NoteEvent
-from rameau.services.music_theory import format_key_name, key_prefers_flats, parse_key_name
+from rameau.services.music_theory import (
+    chord_pitch_class_weights,
+    format_key_name,
+    key_prefers_flats,
+    parse_key_name,
+)
 
 _SHARP_DEGREES: tuple[str, ...] = (
     "1",
@@ -47,6 +52,7 @@ _LINE_START_TOLERANCE_SEC = 0.12
 _LINE_END_GUARD_SEC = 0.05
 
 JianpuSource = Literal["vocal", "instrumental", "fill", "bass"]
+JianpuStyleTag = Literal["scoop", "passing", "flat_onset", "sharp_onset"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +67,10 @@ class JianpuNote:
     beats: float
     text_token: str
     source: JianpuSource | None = None
+    cents_offset: int | None = None
+    style_tag: JianpuStyleTag | None = None
+    target_degree: str | None = None
+    hint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,12 +187,188 @@ def _partition_into_bars(
     return bars
 
 
+def _is_chromatic_degree(degree: str) -> bool:
+    return degree.strip().startswith(("#", "b"))
+
+
+def _extract_chord_pc_intervals(
+    timed_chords: Sequence[Any] | None,
+) -> list[tuple[float, float, frozenset[int]]]:
+    if not timed_chords:
+        return []
+    intervals: list[tuple[float, float, frozenset[int]]] = []
+    for item in timed_chords:
+        if isinstance(item, dict):
+            raw_label = item.get("original_chord") or item.get("chord") or ""
+            start_val = item.get("start_sec")
+            end_val = item.get("end_sec")
+        else:
+            raw_label = getattr(item, "original_chord", None) or getattr(item, "chord", "")
+            start_val = getattr(item, "start_sec", None)
+            end_val = getattr(item, "end_sec", None)
+        label = str(raw_label).strip()
+        if not label or label == "N" or start_val is None or end_val is None:
+            continue
+        try:
+            start_sec = float(start_val)
+            end_sec = float(end_val)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_sec) and math.isfinite(end_sec)) or end_sec <= start_sec:
+            continue
+        weights = chord_pitch_class_weights(label)
+        pcs = frozenset(pc for pc, w in weights.items() if w > 0.0)
+        if pcs:
+            intervals.append((start_sec, end_sec, pcs))
+    intervals.sort(key=lambda entry: (entry[0], entry[1]))
+    return intervals
+
+
+def _resolve_chord_pcs_at(
+    midpoint_sec: float,
+    chord_intervals: Sequence[tuple[float, float, frozenset[int]]],
+) -> frozenset[int] | None:
+    for c_start, c_end, pcs in chord_intervals:
+        if c_start <= midpoint_sec < c_end:
+            return pcs
+        if c_start > midpoint_sec:
+            break
+    return None
+
+
+def _match_note_event(
+    jnote: JianpuNote,
+    index: int,
+    note_events: Sequence[NoteEvent] | None,
+) -> NoteEvent | None:
+    if not note_events:
+        return None
+    if index < len(note_events):
+        cand = note_events[index]
+        if int(cand.midi) == jnote.midi and abs(float(cand.start_sec) - jnote.start_sec) <= 0.01:
+            return cand
+    best: NoteEvent | None = None
+    best_diff = 0.02 + 1e-9
+    for ev in note_events:
+        if int(ev.midi) != jnote.midi:
+            continue
+        diff = abs(float(ev.start_sec) - jnote.start_sec)
+        if diff <= best_diff:
+            best_diff = diff
+            best = ev
+    return best
+
+
+def annotate_vocal_jianpu_notes(
+    notes: Sequence[JianpuNote],
+    note_events: Sequence[NoteEvent] | None = None,
+    *,
+    timed_chords: Sequence[Any] | None = None,
+) -> list[JianpuNote]:
+    """Attach non-collapsing vocal style & pitch-drift annotations without altering note count."""
+    if not notes:
+        return []
+
+    chord_intervals = _extract_chord_pc_intervals(timed_chords)
+    vocal_indices = [i for i, n in enumerate(notes) if n.source in (None, "vocal")]
+    out = list(notes)
+
+    for pos, idx in enumerate(vocal_indices):
+        cur = notes[idx]
+        prev_note = notes[vocal_indices[pos - 1]] if pos > 0 else None
+        next_note = (
+            notes[vocal_indices[pos + 1]] if pos + 1 < len(vocal_indices) else None
+        )
+
+        matched_event = _match_note_event(cur, idx, note_events)
+        if matched_event is not None:
+            raw_midi = float(matched_event.raw_midi)
+            if math.isfinite(raw_midi) and raw_midi != float(cur.midi):
+                cents_offset: int | None = round((raw_midi - float(cur.midi)) * 100.0)
+            else:
+                cents_offset = None
+        else:
+            cents_offset = cur.cents_offset
+
+        midpoint = 0.5 * (float(cur.start_sec) + float(cur.end_sec))
+        active_pcs = (
+            _resolve_chord_pcs_at(midpoint, chord_intervals)
+            if chord_intervals
+            else None
+        )
+        is_chord_tone = active_pcs is not None and (cur.midi % 12) in active_pcs
+
+        style_tag: JianpuStyleTag | None = None
+        target_degree: str | None = None
+        hint: str | None = None
+
+        if _is_chromatic_degree(cur.degree):
+            if (
+                not is_chord_tone
+                and next_note is not None
+                and (float(next_note.start_sec) - float(cur.end_sec)) <= 0.25
+                and not _is_chromatic_degree(next_note.degree)
+            ):
+                has_diatonic_prev = (
+                    prev_note is not None
+                    and (float(cur.start_sec) - float(prev_note.end_sec)) <= 0.25
+                    and not _is_chromatic_degree(prev_note.degree)
+                )
+                if next_note.midi - cur.midi == 1:
+                    if (
+                        has_diatonic_prev
+                        and prev_note is not None
+                        and cur.midi - prev_note.midi == 1
+                    ):
+                        style_tag = "passing"
+                        target_degree = next_note.degree
+                        hint = f"半音经过 → {next_note.degree}"
+                    else:
+                        style_tag = "scoop"
+                        target_degree = next_note.degree
+                        hint = f"滑向 {next_note.degree}（半音趋近）"
+                elif next_note.midi - cur.midi == -1:
+                    if (
+                        has_diatonic_prev
+                        and prev_note is not None
+                        and prev_note.midi - cur.midi == 1
+                    ):
+                        style_tag = "passing"
+                        target_degree = next_note.degree
+                        hint = f"半音经过 → {next_note.degree}"
+                    else:
+                        style_tag = "scoop"
+                        target_degree = next_note.degree
+                        hint = f"下行趋近 → {next_note.degree}"
+        elif cents_offset is not None and abs(cents_offset) >= 30:
+            if cents_offset < 0:
+                style_tag = "flat_onset"
+                target_degree = None
+                hint = f"原唱起音偏低 ({cents_offset}¢)"
+            else:
+                style_tag = "sharp_onset"
+                target_degree = None
+                hint = f"原唱起音偏高 (+{cents_offset}¢)"
+
+        out[idx] = replace(
+            cur,
+            cents_offset=cents_offset,
+            style_tag=style_tag,
+            target_degree=target_degree,
+            hint=hint,
+        )
+
+    return out
+
+
 def notes_to_jianpu(
     notes: Sequence[NoteEvent],
     *,
     key: str = "C Major",
     tempo_bpm: float = 100.0,
     beats_per_bar: int = 4,
+    timed_chords: Sequence[Any] | None = None,
+    annotate_style: bool = True,
 ) -> JianpuScore:
     """Convert quantized NoteEvents into a Movable-Do JianpuScore grouped into bars."""
     if not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0:
@@ -219,6 +405,13 @@ def notes_to_jianpu(
                 beats=round(beats, 4),
                 text_token=token,
             )
+        )
+
+    if annotate_style:
+        jianpu_notes = annotate_vocal_jianpu_notes(
+            jianpu_notes,
+            notes,
+            timed_chords=timed_chords,
         )
 
     bars = _partition_into_bars(jianpu_notes, beats_per_bar)

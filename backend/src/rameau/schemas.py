@@ -362,6 +362,10 @@ class JianpuNoteResponse(BaseModel):
     beats: float
     text_token: str
     source: Literal["vocal", "instrumental", "fill", "bass"] | None = None
+    cents_offset: int | None = None
+    style_tag: Literal["scoop", "passing", "flat_onset", "sharp_onset"] | None = None
+    target_degree: str | None = None
+    hint: str | None = None
 
 
 class BarlineResponse(BaseModel):

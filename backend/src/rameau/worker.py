@@ -188,6 +188,34 @@ def _load_cached_rhythm_metadata(
     return tempo_bpm, beat_offset_sec, time_signature
 
 
+def _load_cached_timed_chords(
+    cfg: Settings,
+    song_id: str,
+    song_dir: Path,
+) -> list[dict[str, Any]] | None:
+    """Load cached timed chord segments from `chords_json` asset or `song_dir/chords.json`."""
+    candidates: list[Path] = []
+    chords_asset = get_asset(cfg.db_path, song_id, "chords_json")
+    if chords_asset is not None:
+        cand = Path(chords_asset["rel_path"])
+        if not cand.is_absolute():
+            cand = cfg.data_dir / cand
+        candidates.append(cand)
+    candidates.append(song_dir / "chords.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        raw_chords = payload.get("chords") if isinstance(payload, dict) else None
+        if isinstance(raw_chords, list):
+            return raw_chords
+    return None
+
+
 def _run_instrumental_melody_pipeline(
     context: JobContext,
     *,
@@ -424,12 +452,14 @@ def _run_vocals_and_melody_pipeline(
         if song_detail is not None and song_detail.get("original_key")
         else None
     )
+    timed_chords = _load_cached_timed_chords(cfg, song_id, song_dir)
     quantized = segment_pitch_contour(
         contour,
         audio_path=sep_res.vocals_path,
         grid_subdivision=16,
         detail_level=detail_level,
         key_name=song_key_name,
+        timed_chords=timed_chords,
     )
     time_signature = "4/4"
     melody_payload = {

@@ -27,6 +27,7 @@ from rameau.engines.quantizer import NoteEvent, align_bar_phase_to_chords
 from rameau.services.chordpro import parse_chordpro_header
 from rameau.services.jianpu import (
     JianpuNote,
+    annotate_vocal_jianpu_notes,
     filter_line_jianpu_notes,
     notes_to_jianpu,
     resolve_jianpu_tonic,
@@ -752,6 +753,8 @@ def _prepare_sheet_jianpu(
     original_key: str | None,
     target_key: str | None,
     tempo_bpm: float | None,
+    timed_chords: Sequence[Any] | None = None,
+    annotate_vocal: bool = False,
 ) -> tuple[list[JianpuNote] | None, str | None, bool]:
     """Convert optional melody notes to Movable-Do Jianpu notes and transposed header."""
     if not melody_notes:
@@ -760,6 +763,11 @@ def _prepare_sheet_jianpu(
     jianpu_notes: list[JianpuNote] = []
     if isinstance(melody_notes[0], JianpuNote):
         jianpu_notes = [n for n in melody_notes if isinstance(n, JianpuNote)]
+        if annotate_vocal and jianpu_notes:
+            jianpu_notes = annotate_vocal_jianpu_notes(
+                jianpu_notes,
+                timed_chords=timed_chords,
+            )
     else:
         note_events = [n for n in melody_notes if isinstance(n, NoteEvent)]
         if note_events:
@@ -770,12 +778,16 @@ def _prepare_sheet_jianpu(
                     note_events,
                     key=score_key,
                     tempo_bpm=resolved_tempo,
+                    timed_chords=timed_chords if annotate_vocal else None,
+                    annotate_style=annotate_vocal,
                 )
             except ValueError:
                 jscore = notes_to_jianpu(
                     note_events,
                     key="C Major",
                     tempo_bpm=resolved_tempo,
+                    timed_chords=timed_chords if annotate_vocal else None,
+                    annotate_style=annotate_vocal,
                 )
             jianpu_notes = jscore.notes
 
@@ -1102,6 +1114,8 @@ def align_chords_and_lyrics(
         original_key=clean_orig_key,
         target_key=target_key,
         tempo_bpm=tempo_bpm,
+        timed_chords=timed_chords,
+        annotate_vocal=True,
     )
     inst_jianpu_notes, inst_jianpu_key_header, has_instrumental_jianpu = _prepare_sheet_jianpu(
         instrumental_melody_notes,

@@ -19,6 +19,8 @@ from rameau.engines.chordino import ChordSegment
 from rameau.engines.crepe_pitch import CrepePitchTracker
 from rameau.engines.quantizer import (
     NoteEvent,
+    _merge_same_pitch_micro_gaps,
+    _snap_midi_to_key_scale,
     estimate_tempo_and_beat_offset,
     segment_pitch_contour,
 )
@@ -30,6 +32,7 @@ from rameau.services.chord_sheet import (
 )
 from rameau.services.jianpu import (
     JianpuNote,
+    annotate_vocal_jianpu_notes,
     format_jianpu_note_text,
     format_line_jianpu,
     midi_to_jianpu_token,
@@ -662,17 +665,17 @@ def test_segment_pitch_contour_key_scale_snap_and_consonant_gap_preservation() -
     """Diatonic Scale Snap fixes flat-scoop accidentals while keeping centered chromatics & articulated steps."""
     import numpy as np
 
-    # 3 notes in C Major separated by 0.10s gaps:
-    # - 0.00..0.28s: 66.22 (flat-scoop G4 -> snaps to 67 = 5)
+    # 4 notes in C Major separated by 0.10s gaps:
+    # - 0.00..0.28s: 66.26 (flat-scoop G4 outside +-0.22st tol -> snaps to 67 = 5)
     # - 0.38..0.50s: 65.00 (0.12s articulated F4 after 0.10s gap -> must NOT be absorbed as ornament!)
     # - 0.60..0.90s: 63.26 (flat-scoop E4 -> snaps to 64 = 3)
-    # - 1.00..1.30s: 66.04 (dead-center intentional F#4 within +-0.15st -> stays 66 = #4!)
+    # - 1.00..1.30s: 66.20 (centered intentional F#4 within +-0.22st -> stays 66 = #4!)
     times = np.arange(135, dtype=np.float64) * 0.01
     midi_vals = np.zeros(135, dtype=np.float64)
-    midi_vals[0:28] = 66.22
+    midi_vals[0:28] = 66.26
     midi_vals[38:50] = 65.00
     midi_vals[60:90] = 63.26
-    midi_vals[100:130] = 66.04
+    midi_vals[100:130] = 66.20
     freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
     confs = np.where(midi_vals > 0.0, 0.88, 0.0)
     contour = np.column_stack((times, freqs, confs)).astype(np.float32)
@@ -685,3 +688,220 @@ def test_segment_pitch_contour_key_scale_snap_and_consonant_gap_preservation() -
         key_name="C Major",
     )
     assert [n.midi for n in res.notes] == [67, 65, 64, 66]
+
+
+def test_snap_midi_to_key_scale_accidental_tol_and_chord_pcs_protection() -> None:
+    """Wider 0.22st tol preserves +-22c chromatics, and chord_pcs protects out-of-key chord tones."""
+    c_major_pcs = frozenset({0, 2, 4, 5, 7, 9, 11})
+    d7_pcs = frozenset({2, 6, 9, 0})  # D, F#, A, C
+    c_triad_pcs = frozenset({0, 4, 7})  # C, E, G
+
+    # +/-22c dead-center accidental preserved without chord_pcs
+    assert _snap_midi_to_key_scale(66.20, c_major_pcs) == 66
+    assert _snap_midi_to_key_scale(65.80, c_major_pcs) == 66
+    # Outside 0.22st on non-chord tone snaps to adjacent scale degree
+    assert _snap_midi_to_key_scale(66.30, c_major_pcs, chord_pcs=c_triad_pcs) == 67
+    # Genuine chord tone (#4 = F# on D7 in C Major) is preserved even at +0.30st
+    assert _snap_midi_to_key_scale(66.30, c_major_pcs, chord_pcs=d7_pcs) == 66
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_segment_pitch_contour_respects_timed_chords_for_chord_tone_snap() -> None:
+    """segment_pitch_contour preserves #4 over D7 while snapping #4 (66.30) over C."""
+    import numpy as np
+
+    times = np.arange(100, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(100, dtype=np.float64)
+    midi_vals[5:40] = 66.30  # under C -> snaps to 67 (5)
+    midi_vals[55:90] = 66.30  # under D7 -> preserved as 66 (#4)
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    confs = np.where(midi_vals > 0.0, 0.90, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    timed_chords = [
+        {"start_sec": 0.0, "end_sec": 0.50, "chord": "C"},
+        {"start_sec": 0.50, "end_sec": 1.00, "chord": "D7"},
+    ]
+    res = segment_pitch_contour(
+        contour,
+        tempo_bpm=120.0,
+        grid_subdivision=16,
+        detail_level="clean",
+        key_name="C Major",
+        timed_chords=timed_chords,
+    )
+    assert [n.midi for n in res.notes] == [67, 66]
+
+
+def test_merge_same_pitch_micro_gaps_preserves_strongly_snapped_onset() -> None:
+    """Do NOT merge adjacent same-MIDI notes when raw_midi differs by > 0.35st."""
+    # Strongly snapped onset (66.22 -> 67) followed by steady 67.0 within 0.04s micro-gap
+    snapped_onset = (0.00, 0.20, 67, 66.22, 0.90)
+    steady_target = (0.24, 0.60, 67, 67.00, 0.92)
+    steady_tail = (0.63, 0.90, 67, 66.96, 0.91)
+
+    merged = _merge_same_pitch_micro_gaps([snapped_onset, steady_target, steady_tail], [])
+    assert len(merged) == 2
+    assert merged[0][3] == pytest.approx(66.22)
+    assert merged[1][0] == pytest.approx(0.24)
+    assert merged[1][1] == pytest.approx(0.90)
+
+
+def test_annotate_vocal_jianpu_notes_option_b_style_and_chord_protection() -> None:
+    """Option B annotates scoop, passing, flat/sharp onset, skips chord tones & non-vocals, and keeps count."""
+    # Sequence in C Major:
+    # 0: #4 (66) -> 5 (67): upward scoop (even with legacy raw_midi == midi)
+    # 1: 5  (67)
+    # 2: #2 (63) -> 3 (64): upward scoop
+    # 3: 3  (64)
+    # 4: 4  (65) -> #4 (66) -> 5 (67): passing
+    # 5: #4 (66) -> passing
+    # 6: 5  (67)
+    # 7: 6  (69) -> b6 (68) -> 5 (67): downward passing
+    # 8: b6 (68)
+    # 9: 5  (67)
+    # 10: #4 (66) under D7 chord -> chord tone, must stay untagged
+    # 11: 5  (67)
+    # 12: 5  (67, raw_midi=66.22 -> -78c) -> flat_onset
+    # 13: 5  (67, raw_midi=67.35 -> +35c) -> sharp_onset
+    # 14: #4 (66) with source="instrumental" -> non-vocal, must stay untagged
+    events = [
+        NoteEvent(0.0, 0.2, 66, 66.0, 0.9, beats=0.5),
+        NoteEvent(0.25, 0.6, 67, 67.0, 0.95, beats=1.0),
+        NoteEvent(1.0, 1.2, 63, 63.04, 0.9, beats=0.5),
+        NoteEvent(1.25, 1.6, 64, 64.0, 0.95, beats=1.0),
+        NoteEvent(2.0, 2.3, 65, 65.0, 0.95, beats=0.5),
+        NoteEvent(2.35, 2.55, 66, 66.02, 0.9, beats=0.5),
+        NoteEvent(2.6, 3.0, 67, 67.0, 0.95, beats=1.0),
+        NoteEvent(3.2, 3.5, 69, 69.0, 0.95, beats=0.5),
+        NoteEvent(3.55, 3.75, 68, 68.0, 0.9, beats=0.5),
+        NoteEvent(3.8, 4.2, 67, 67.0, 0.95, beats=1.0),
+        NoteEvent(4.5, 4.8, 66, 66.0, 0.92, beats=0.5),
+        NoteEvent(4.85, 5.2, 67, 67.0, 0.95, beats=1.0),
+        NoteEvent(5.5, 5.7, 67, 66.22, 0.9, beats=0.5),
+        NoteEvent(6.0, 6.2, 67, 67.35, 0.9, beats=0.5),
+        NoteEvent(6.5, 6.7, 66, 66.0, 0.9, beats=0.5),
+    ]
+    base_notes = notes_to_jianpu(
+        events, key="C Major", tempo_bpm=120.0, annotate_style=False
+    ).notes
+    # Override note 8 to "b6" (since C Major prefers sharps by default) and note 14 as instrumental.
+    mixed_notes = list(base_notes)
+    mixed_notes[8] = JianpuNote(
+        start_sec=mixed_notes[8].start_sec,
+        end_sec=mixed_notes[8].end_sec,
+        midi=68,
+        degree="b6",
+        octave_shift=0,
+        beats=0.5,
+        text_token="b6_",
+    )
+    mixed_notes[14] = JianpuNote(
+        start_sec=mixed_notes[14].start_sec,
+        end_sec=mixed_notes[14].end_sec,
+        midi=66,
+        degree="#4",
+        octave_shift=0,
+        beats=0.5,
+        text_token="#4_",
+        source="instrumental",
+    )
+    # Also add a following note 15 (vocal 5) after instrumental note 14 so instrumental note has a neighbor
+    mixed_notes.append(
+        JianpuNote(6.75, 7.0, 67, "5", 0, 0.5, "5_", source="vocal")
+    )
+    events_full = list(events) + [NoteEvent(6.75, 7.0, 67, 67.0, 0.95, beats=0.5)]
+
+    timed_chords = [
+        {"start_sec": 0.0, "end_sec": 4.4, "chord": "C"},
+        {"start_sec": 4.4, "end_sec": 5.4, "chord": "D7"},
+        {"start_sec": 5.4, "end_sec": 7.5, "chord": "C"},
+    ]
+    annotated = annotate_vocal_jianpu_notes(
+        mixed_notes,
+        events_full,
+        timed_chords=timed_chords,
+    )
+    assert len(annotated) == len(mixed_notes)
+
+    # 0: #4 -> 5 legacy scoop
+    assert annotated[0].cents_offset is None
+    assert annotated[0].style_tag == "scoop"
+    assert annotated[0].target_degree == "5"
+    assert annotated[0].hint == "滑向 5（半音趋近）"
+
+    # 2: #2 -> 3 scoop with small +4c offset
+    assert annotated[2].cents_offset == 4
+    assert annotated[2].style_tag == "scoop"
+    assert annotated[2].target_degree == "3"
+
+    # 5: 4 -> #4 -> 5 passing
+    assert annotated[5].style_tag == "passing"
+    assert annotated[5].target_degree == "5"
+    assert annotated[5].hint == "半音经过 → 5"
+
+    # 8: 6 -> b6 -> 5 downward passing
+    assert annotated[8].style_tag == "passing"
+    assert annotated[8].target_degree == "5"
+    assert annotated[8].hint == "半音经过 → 5"
+
+    # 10: #4 on D7 chord tone -> untagged
+    assert annotated[10].style_tag is None
+    assert annotated[10].target_degree is None
+    assert annotated[10].hint is None
+
+    # 12: flat_onset (-78c)
+    assert annotated[12].cents_offset == -78
+    assert annotated[12].style_tag == "flat_onset"
+    assert annotated[12].target_degree is None
+    assert annotated[12].hint == "原唱起音偏低 (-78¢)"
+
+    # 13: sharp_onset (+35c)
+    assert annotated[13].cents_offset == 35
+    assert annotated[13].style_tag == "sharp_onset"
+    assert annotated[13].target_degree is None
+    assert annotated[13].hint == "原唱起音偏高 (+35¢)"
+
+    # 14: non-vocal instrumental note -> untagged
+    assert annotated[14].source == "instrumental"
+    assert annotated[14].style_tag is None
+    assert annotated[14].cents_offset is None
+
+
+def test_chord_sheet_preserves_vocal_style_hints_across_transposition() -> None:
+    """align_chords_and_lyrics uses original_chord for chord protection and retains Option B fields."""
+    chords = [
+        ChordSegment(0.0, 2.0, "C"),
+        ChordSegment(2.0, 4.0, "D7"),
+    ]
+    lrc = "[00:00.00]Line one\n[00:02.00]Line two\n"
+    melody = [
+        NoteEvent(0.2, 0.4, 66, 66.0, 0.9, beats=0.5),  # #4 -> 5 scoop on C
+        NoteEvent(0.45, 0.9, 67, 67.0, 0.95, beats=1.0),
+        NoteEvent(1.0, 1.3, 67, 66.22, 0.92, beats=0.5),  # flat_onset -78c on C
+        NoteEvent(2.2, 2.5, 66, 66.0, 0.92, beats=0.5),  # #4 on D7 (chord tone -> untagged)
+        NoteEvent(2.55, 3.0, 67, 67.0, 0.95, beats=1.0),
+    ]
+    sheet = align_chords_and_lyrics(
+        chords,
+        lrc,
+        original_key="C Major",
+        semitone_shift=2,  # transpose display to D Major / E7, while original_chord stays C / D7
+        melody_notes=melody,
+        tempo_bpm=120.0,
+    )
+    lyric_lines = [ln for ln in sheet.lines if ln.kind == "lyric"]
+    assert len(lyric_lines) == 2
+
+    line1_lead = lyric_lines[0].lead_jianpu_notes
+    assert len(line1_lead) == 3
+    assert line1_lead[0].source == "vocal"
+    assert line1_lead[0].style_tag == "scoop"
+    assert line1_lead[0].target_degree == "5"
+    assert line1_lead[2].style_tag == "flat_onset"
+    assert line1_lead[2].cents_offset == -78
+
+    line2_lead = lyric_lines[1].lead_jianpu_notes
+    assert len(line2_lead) == 2
+    assert line2_lead[0].source == "vocal"
+    assert line2_lead[0].style_tag is None

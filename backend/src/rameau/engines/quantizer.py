@@ -885,6 +885,8 @@ def _merge_same_pitch_micro_gaps(
         if (
             cur[2] == prev[2]
             and gap_sec <= _SAME_PITCH_MERGE_MAX_GAP_SEC + 1e-4
+            # Keep strongly snapped onset notes (e.g. raw_midi=66.22 -> 67) distinct from steady neighbors.
+            and abs(prev[3] - cur[3]) <= 0.35
             and not _has_onset_near(onset_times, prev[1] - 0.04, cur[0] + 0.06)
             and not _is_rearticulated_same_midi(prev, cur, times, local_rms)
         ):
@@ -921,18 +923,22 @@ def _snap_midi_to_key_scale(
     raw_midi: float,
     scale_pcs: frozenset[int] | None,
     *,
-    accidental_tol: float = 0.15,
+    accidental_tol: float = 0.22,
+    chord_pcs: frozenset[int] | None = None,
 ) -> int:
     """Round continuous MIDI with gentle magnetic pull toward in-key diatonic scale degrees.
 
-    If `round(raw_midi)` is already in-key, keep it. If it lands on an out-of-key
-    accidental, preserve the accidental ONLY when `abs(raw_midi - nearest) <= accidental_tol`
-    (dead-center intentional chromatic pitch); otherwise snap toward the adjacent in-key
-    scale degree in the direction of `raw_midi - nearest` (eliminating flat-attack scoop
-    artifacts like `63.26 -> #2` instead of `64 = 3` in C Major).
+    If `round(raw_midi)` is already in-key or belongs to the active chord (`chord_pcs`),
+    keep it. If it lands on an out-of-key non-chord accidental, preserve the accidental
+    ONLY when `abs(raw_midi - nearest) <= accidental_tol` (dead-center intentional
+    chromatic pitch); otherwise snap toward the adjacent in-key scale degree in the
+    direction of `raw_midi - nearest` (eliminating flat-attack scoop artifacts like
+    `63.26 -> #2` instead of `64 = 3` in C Major).
     """
     nearest = round(raw_midi)
     if scale_pcs is None or (nearest % 12) in scale_pcs:
+        return nearest
+    if chord_pcs is not None and (nearest % 12) in chord_pcs:
         return nearest
     err = raw_midi - float(nearest)
     if abs(err) <= accidental_tol:
@@ -942,6 +948,55 @@ def _snap_midi_to_key_scale(
     if (cand % 12) in scale_pcs:
         return cand
     return nearest
+
+
+def _extract_chord_pc_intervals(
+    timed_chords: Sequence[Any] | None,
+) -> list[tuple[float, float, frozenset[int]]]:
+    """Resolve `(start_sec, end_sec, chord_pcs)` intervals from timed chords."""
+    if not timed_chords:
+        return []
+    from rameau.services.music_theory import chord_pitch_class_weights
+
+    intervals: list[tuple[float, float, frozenset[int]]] = []
+    for item in timed_chords:
+        if isinstance(item, dict):
+            raw_label = item.get("original_chord") or item.get("chord") or ""
+            start_val = item.get("start_sec")
+            end_val = item.get("end_sec")
+        else:
+            raw_label = getattr(item, "original_chord", None) or getattr(item, "chord", "")
+            start_val = getattr(item, "start_sec", None)
+            end_val = getattr(item, "end_sec", None)
+        label = str(raw_label).strip()
+        if not label or label == "N" or start_val is None or end_val is None:
+            continue
+        try:
+            start_sec = float(start_val)
+            end_sec = float(end_val)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_sec) and math.isfinite(end_sec)) or end_sec <= start_sec:
+            continue
+        weights = chord_pitch_class_weights(label)
+        pcs = frozenset(pc for pc, w in weights.items() if w > 0.0)
+        if pcs:
+            intervals.append((start_sec, end_sec, pcs))
+    intervals.sort(key=lambda entry: (entry[0], entry[1]))
+    return intervals
+
+
+def _resolve_chord_pcs_at(
+    midpoint_sec: float,
+    chord_intervals: Sequence[tuple[float, float, frozenset[int]]],
+) -> frozenset[int] | None:
+    """Return active chord pitch classes covering `midpoint_sec`, or `None`."""
+    for c_start, c_end, pcs in chord_intervals:
+        if c_start <= midpoint_sec < c_end:
+            return pcs
+        if c_start > midpoint_sec:
+            break
+    return None
 
 
 def segment_pitch_contour(
@@ -955,6 +1010,7 @@ def segment_pitch_contour(
     grid_subdivision: int = 8,
     detail_level: DetailLevel = "clean",
     key_name: str | None = None,
+    timed_chords: Sequence[Any] | None = None,
 ) -> MelodyQuantizationResult:
     """Segment an `(N, 3)` `[time_sec, f0_hz, confidence]` contour into quantized NoteEvents."""
     if detail_level not in {"clean", "detailed"}:
@@ -1162,6 +1218,9 @@ def segment_pitch_contour(
     # 4. Filter micro-glitches (< effective_min_note_sec), rescuing loud, high-confidence,
     #    gap-isolated staccato syllables (e.g. "What" with crisp /t/ stop >= 0.07s).
     scale_pcs = _resolve_diatonic_scale_pcs(key_name)
+    chord_intervals = (
+        _extract_chord_pc_intervals(timed_chords) if scale_pcs is not None else []
+    )
     raw_notes: list[tuple[float, float, int, float, float]] = []
     seg_bounds = [
         (float(times[s[0]]), float(times[s[-1]]) + hop_sec) for s in refined_segments
@@ -1219,7 +1278,12 @@ def segment_pitch_contour(
             )
         else:
             raw_midi = float(np.median(seg_midi))
-        midi_int = _snap_midi_to_key_scale(raw_midi, scale_pcs)
+        chord_pcs = (
+            _resolve_chord_pcs_at(0.5 * (start_sec + end_sec), chord_intervals)
+            if chord_intervals
+            else None
+        )
+        midi_int = _snap_midi_to_key_scale(raw_midi, scale_pcs, chord_pcs=chord_pcs)
         raw_notes.append((start_sec, end_sec, midi_int, raw_midi, conf_val))
 
     if detail_level == "clean":

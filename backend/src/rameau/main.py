@@ -458,6 +458,10 @@ def _to_jianpu_note_responses(notes: Sequence[Any]) -> list[JianpuNoteResponse]:
             beats=note.beats,
             text_token=note.text_token,
             source=getattr(note, "source", None),
+            cents_offset=getattr(note, "cents_offset", None),
+            style_tag=getattr(note, "style_tag", None),
+            target_degree=getattr(note, "target_degree", None),
+            hint=getattr(note, "hint", None),
         )
         for note in notes
     ]
@@ -985,6 +989,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         contour,
                         audio_path=target_audio,
                         grid_subdivision=grid_subdivision,
+                        key_name=cleaned_key,
                     )
                     if not quantized.notes:
                         raise ValueError(
@@ -1024,18 +1029,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     time_signature=score.time_signature,
                     note_count=len(score.notes),
                     jianpu_text=rendered_text,
-                    notes=[
-                        JianpuNoteResponse(
-                            start_sec=note.start_sec,
-                            end_sec=note.end_sec,
-                            midi=note.midi,
-                            degree=note.degree,
-                            octave_shift=note.octave_shift,
-                            beats=note.beats,
-                            text_token=note.text_token,
-                        )
-                        for note in score.notes
-                    ],
+                    notes=_to_jianpu_note_responses(score.notes),
                     vocal_separated=separate_vocals,
                     pitch_engine=engine_name,
                 )
@@ -1249,6 +1243,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
 
         song_key_name = str(song["original_key"]) if song.get("original_key") else None
+        timed_chords: list[dict[str, Any]] | None = None
+        chords_candidates: list[Path] = []
+        chords_asset = get_asset(cfg.db_path, song_id, "chords_json")
+        if chords_asset is not None:
+            ch_cand = Path(chords_asset["rel_path"])
+            if not ch_cand.is_absolute():
+                ch_cand = cfg.data_dir / ch_cand
+            chords_candidates.append(ch_cand)
+        chords_candidates.append(song_dir / "chords.json")
+        for chords_cand in chords_candidates:
+            if not chords_cand.is_file():
+                continue
+            try:
+                chords_payload = json.loads(chords_cand.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            raw_chords = (
+                chords_payload.get("chords") if isinstance(chords_payload, dict) else None
+            )
+            if isinstance(raw_chords, list):
+                timed_chords = raw_chords
+                break
+
         try:
             contour = load_pitch_contour(pitch_path)
             quantized = segment_pitch_contour(
@@ -1258,6 +1275,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 grid_subdivision=16,
                 detail_level=resolved_detail,
                 key_name=song_key_name,
+                timed_chords=timed_chords,
             )
         except EngineNotInstalledError as exc:
             raise HTTPException(

@@ -9,6 +9,7 @@ import math
 import sys
 import types
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -403,8 +404,10 @@ def _install_fake_pipeline_with_basic_pitch(
         tempo_bpm: float | None = None,
         grid_subdivision: int = 16,
         detail_level: str = "clean",
+        key_name: str | None = None,
+        timed_chords: Sequence[Any] | None = None,
     ) -> MelodyQuantizationResult:
-        del contour, audio_path, tempo_bpm, detail_level
+        del contour, audio_path, tempo_bpm, detail_level, key_name, timed_chords
         return MelodyQuantizationResult(
             notes=[
                 NoteEvent(2.5, 3.0, 60, 60.0, 0.95, beats=1.0, start_beat=4.5),

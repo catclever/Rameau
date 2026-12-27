@@ -162,6 +162,19 @@ function JianpuNoteRibbon({
           ? "-bottom-[7px]"
           : "-bottom-[3px]";
 
+  const isVocalStyleApproach =
+    variant === "vocal" &&
+    (note.style_tag === "scoop" || note.style_tag === "passing");
+  const isVocalOnsetDrift =
+    variant === "vocal" &&
+    (note.style_tag === "flat_onset" || note.style_tag === "sharp_onset");
+  const approachArrow =
+    note.style_tag === "passing"
+      ? "→"
+      : note.hint?.includes("下行")
+        ? "↘"
+        : "↗";
+
   const colorClasses =
     variant === "instrumental"
       ? isCurrent
@@ -181,11 +194,17 @@ function JianpuNoteRibbon({
             : isPast
               ? "border-l-2 bg-[#3B536E]/25 text-[#3B536E] border-[#3B536E]/70"
               : "border-l-2 bg-[#3B536E]/12 text-[#3B536E]/90 border-[#3B536E]/40 hover:bg-[#3B536E]/25"
-          : isCurrent
-            ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
-            : isPast
-              ? "border-l-2 bg-patina/25 text-patina border-patina/70"
-              : "border-l-2 bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
+          : isVocalStyleApproach
+            ? isCurrent
+              ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+              : isPast
+                ? "border border-dashed bg-patina/15 text-patina/85 border-patina/60"
+                : "border border-dashed bg-patina/[0.06] text-patina/75 border-patina/45 hover:bg-patina/15"
+            : isCurrent
+              ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+              : isPast
+                ? "border-l-2 bg-patina/25 text-patina border-patina/70"
+                : "border-l-2 bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
 
   const rolePrefix =
     variant === "instrumental"
@@ -195,6 +214,7 @@ function JianpuNoteRibbon({
         : variant === "bass"
           ? "贝斯"
           : "人声";
+  const hintPart = note.hint ? ` · ${note.hint}` : "";
 
   return (
     <button
@@ -203,7 +223,7 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${rolePrefix} ${note.degree} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
+      title={`${rolePrefix} ${note.degree}${hintPart} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
         left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
@@ -284,6 +304,25 @@ function JianpuNoteRibbon({
           {Array.from({ length: rhythm.dashes }).map((_, i) => (
             <span key={i}>-</span>
           ))}
+        </span>
+      )}
+
+      {/* Non-collapsing vocal style cues (Option B) */}
+      {isVocalStyleApproach && note.target_degree && clampedWidth >= 5.5 && (
+        <span
+          aria-hidden="true"
+          className="text-[9px] opacity-75 ml-auto shrink-0 leading-none"
+        >
+          {approachArrow}
+          {note.target_degree}
+        </span>
+      )}
+      {isVocalOnsetDrift && clampedWidth >= 4.0 && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute right-0.5 top-0.5 text-[8px] opacity-55 leading-none"
+        >
+          {note.style_tag === "flat_onset" ? "↗" : "↘"}
         </span>
       )}
     </button>
