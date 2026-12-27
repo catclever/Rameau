@@ -1076,9 +1076,10 @@ def segment_pitch_contour(
         else (est_tempo if est_tempo is not None else _DEFAULT_TEMPO_BPM)
     )
     if min_note_sec is None and detail_level == "clean":
-        # Gentle BPM-adaptive floor: 0.12s at <=96 BPM, ~0.10s at 112 BPM, ~0.089s at 129 BPM
-        # so fast-tempo songs do not lose clean 8th-note vowels (e.g. "Just", "So").
-        effective_min_note_sec = min(0.12, max(0.085, 11.5 / float(resolved_tempo)))
+        # Gentle BPM-adaptive floor for fast tempos (>115 BPM): 0.12s at <=108 BPM,
+        # ~0.116s at 112 BPM, ~0.10s at 129 BPM so fast songs keep clean 8th-note vowels
+        # without re-introducing short sub-segments on moderate-tempo songs.
+        effective_min_note_sec = min(0.12, max(0.09, 12.6 / float(resolved_tempo)))
     beat_offset_sec = _compute_beat_offset(beat_times, resolved_tempo)
 
     n_frames = int(arr.shape[0])
@@ -1290,7 +1291,31 @@ def segment_pitch_contour(
                     and seg_peak_rms >= 0.40 * p90_rms
                     and (gap_prev >= 0.05 or gap_next >= 0.05)
                 )
-                is_loud_peak_syllable = conf_val >= 0.75 and seg_peak_rms >= 0.60 * p90_rms
+                # Also rescue very loud, high-confidence syllables (>=0.075s, >=0.75*p90_rms)
+                # that are NOT adjacent same-pitch sub-fragments of a sustained note.
+                cur_midi_est = round(float(np.median(midi_track[seg])))
+                same_pitch_sustained_neighbor = (
+                    (
+                        seg_i > 0
+                        and gap_prev <= 0.03
+                        and (seg_bounds[seg_i - 1][1] - seg_bounds[seg_i - 1][0]) >= 0.18
+                        and round(float(np.median(midi_track[refined_segments[seg_i - 1]])))
+                        == cur_midi_est
+                    )
+                    or (
+                        seg_i + 1 < len(refined_segments)
+                        and gap_next <= 0.03
+                        and (seg_bounds[seg_i + 1][1] - seg_bounds[seg_i + 1][0]) >= 0.18
+                        and round(float(np.median(midi_track[refined_segments[seg_i + 1]])))
+                        == cur_midi_est
+                    )
+                )
+                is_loud_peak_syllable = (
+                    dur_sec >= 0.075
+                    and conf_val >= 0.80
+                    and seg_peak_rms >= 0.75 * p90_rms
+                    and not same_pitch_sustained_neighbor
+                )
                 if is_isolated_staccato or is_loud_peak_syllable:
                     keep_staccato = True
             if not keep_staccato:
