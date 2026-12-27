@@ -48,8 +48,7 @@ _FLAT_DEGREES: tuple[str, ...] = (
     "7",
 )
 
-_LINE_START_TOLERANCE_SEC = 0.12
-_LINE_END_GUARD_SEC = 0.05
+_LINE_MIDPOINT_ANTICIPATION_SEC = 0.10
 
 JianpuSource = Literal["vocal", "instrumental", "fill", "bass"]
 JianpuStyleTag = Literal["scoop", "passing", "flat_onset", "sharp_onset"]
@@ -448,10 +447,15 @@ def filter_line_jianpu_notes(
     start_sec: float,
     end_sec: float,
 ) -> list[JianpuNote]:
-    """Return timed JianpuNote items starting in `[start_sec - 0.12, end_sec - 0.05)`."""
-    lo = float(start_sec) - _LINE_START_TOLERANCE_SEC
-    hi = float(end_sec) - _LINE_END_GUARD_SEC
-    return [note for note in notes if lo <= note.start_sec < hi]
+    """Return timed JianpuNote items whose midpoint falls in `[start_sec - 0.10, end_sec - 0.10)`.
+
+    Using a symmetric half-open midpoint partition guarantees that across contiguous lyric
+    lines every note belongs to at most ONE line (zero boundary duplication) while still
+    assigning slightly anticipated pickup notes cleanly to the line they belong to.
+    """
+    lo = float(start_sec) - _LINE_MIDPOINT_ANTICIPATION_SEC
+    hi = float(end_sec) - _LINE_MIDPOINT_ANTICIPATION_SEC
+    return [note for note in notes if lo <= 0.5 * (note.start_sec + note.end_sec) < hi]
 
 
 def format_line_jianpu(
@@ -459,7 +463,7 @@ def format_line_jianpu(
     start_sec: float,
     end_sec: float,
 ) -> str | None:
-    """Return space-joined Jianpu tokens starting in `[start_sec - 0.12, end_sec - 0.05)`."""
+    """Return space-joined Jianpu tokens belonging to `[start_sec, end_sec)`."""
     matched = filter_line_jianpu_notes(notes, start_sec, end_sec)
     if not matched:
         return None

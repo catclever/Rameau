@@ -585,11 +585,15 @@ def _suppress_octave_jump_segments(
     hop_sec: float,
     *,
     pitch_change_semitones: float,
+    confs: Any | None = None,
+    local_rms: Any | None = None,
+    p90_rms: float | None = None,
 ) -> list[list[int]]:
     """Heal or suppress harmonic-lock jumps (+-12st 2nd harmonic, +19st 3rd harmonic).
 
-    Brief <=100ms octave spikes between differing neighbors are dropped as before;
-    sustained <=450ms harmonic locks (e.g. CREPE jumping to 3*f0 = +19.02st on a
+    Brief <=100ms octave spikes or silence-floor noise frames between differing or
+    gap-separated neighbors are dropped rather than welded across silence; sustained
+    high-energy <=450ms harmonic locks (e.g. CREPE jumping to 3*f0 = +19.02st on a
     bright vowel while both neighbors stay on f0) are folded back to the fundamental.
     """
     if len(segments) < 3:
@@ -632,6 +636,24 @@ def _suppress_octave_jump_segments(
                         gap_right = max(
                             0.0, float(times[next_seg[0]]) - (float(times[cur_seg[-1]]) + hop_sec)
                         )
+                        # Guard against welding two distinct words across a silent consonant gap
+                        # via brief, low-confidence, or silence-floor +19st noise frames.
+                        if is_third_harmonic_jump:
+                            cur_conf = (
+                                float(np.median(confs[cur_seg])) if confs is not None else 0.8
+                            )
+                            cur_rms_ok = True
+                            if (
+                                local_rms is not None
+                                and p90_rms is not None
+                                and p90_rms > 1e-6
+                            ):
+                                cur_rms_ok = float(np.max(local_rms[cur_seg])) >= 0.20 * p90_rms
+                            if dur_cur < 0.06 or cur_conf < 0.60 or not cur_rms_ok:
+                                i += 1
+                                changed = True
+                                continue
+
                         target_mid = 0.5 * (m_prev + m_next)
                         shift = (
                             -19.01955
@@ -1053,6 +1075,10 @@ def segment_pitch_contour(
         if tempo_bpm is not None
         else (est_tempo if est_tempo is not None else _DEFAULT_TEMPO_BPM)
     )
+    if min_note_sec is None and detail_level == "clean":
+        # Gentle BPM-adaptive floor: 0.12s at <=96 BPM, ~0.10s at 112 BPM, ~0.089s at 129 BPM
+        # so fast-tempo songs do not lose clean 8th-note vowels (e.g. "Just", "So").
+        effective_min_note_sec = min(0.12, max(0.085, 11.5 / float(resolved_tempo)))
     beat_offset_sec = _compute_beat_offset(beat_times, resolved_tempo)
 
     n_frames = int(arr.shape[0])
@@ -1195,6 +1221,9 @@ def segment_pitch_contour(
         midi_track,
         hop_sec,
         pitch_change_semitones=pitch_change_semitones,
+        confs=confs,
+        local_rms=local_rms,
+        p90_rms=p90_rms,
     )
     candidate_segments = _coalesce_vibrato_segments(
         candidate_segments,
@@ -1241,7 +1270,7 @@ def segment_pitch_contour(
             keep_staccato = False
             if (
                 detail_level == "clean"
-                and dur_sec >= 0.07
+                and dur_sec >= 0.065
                 and conf_val >= 0.70
                 and local_rms is not None
                 and p90_rms is not None
@@ -1256,7 +1285,13 @@ def segment_pitch_contour(
                     if seg_i + 1 < len(seg_bounds)
                     else 1.0
                 )
-                if seg_peak_rms >= 0.40 * p90_rms and (gap_prev >= 0.05 or gap_next >= 0.05):
+                is_isolated_staccato = (
+                    dur_sec >= 0.07
+                    and seg_peak_rms >= 0.40 * p90_rms
+                    and (gap_prev >= 0.05 or gap_next >= 0.05)
+                )
+                is_loud_peak_syllable = conf_val >= 0.75 and seg_peak_rms >= 0.60 * p90_rms
+                if is_isolated_staccato or is_loud_peak_syllable:
                     keep_staccato = True
             if not keep_staccato:
                 continue

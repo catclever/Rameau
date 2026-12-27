@@ -690,6 +690,50 @@ def test_segment_pitch_contour_key_scale_snap_and_consonant_gap_preservation() -
     assert [n.midi for n in res.notes] == [67, 65, 64, 66]
 
 
+def test_filter_line_jianpu_notes_disjoint_midpoint_and_no_duplication() -> None:
+    from rameau.services.jianpu import filter_line_jianpu_notes
+
+    notes = [
+        JianpuNote(8.27, 8.63, 62, "1", 0, 0.75, "1."),  # midpoint 8.45 -> belongs to [8.47, 10.05)
+        JianpuNote(9.88, 10.04, 71, "6", 0, 0.25, "6="),  # midpoint 9.96 -> belongs ONLY to [10.05, 12.04)
+        JianpuNote(21.00, 21.09, 71, "6", 0, 0.25, "6="),  # midpoint 21.045 -> belongs ONLY to [21.06, 22.99)
+    ]
+    l2 = filter_line_jianpu_notes(notes, 8.47, 10.05)
+    l3 = filter_line_jianpu_notes(notes, 10.05, 12.04)
+    l8 = filter_line_jianpu_notes(notes, 19.36, 21.06)
+    l9 = filter_line_jianpu_notes(notes, 21.06, 22.99)
+    assert [n.degree for n in l2] == ["1"]
+    assert [n.degree for n in l3] == ["6"]
+    assert [n.degree for n in l8] == []
+    assert [n.degree for n in l9] == ["6"]
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_bpm_adaptive_floor_and_no_silence_noise_harmonic_welding() -> None:
+    import numpy as np
+
+    # 1. Fast 129 BPM 0.10s vowel survives clean mode via BPM-adaptive floor (~0.089s)
+    # 2. Two G4 (67) syllables separated by 0.12s silence containing a brief 0.03s low-conf
+    #    +18st noise blip (85) MUST NOT be welded across the silent gap!
+    times = np.arange(80, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(80, dtype=np.float64)
+    confs = np.zeros(80, dtype=np.float64)
+    midi_vals[5:15] = 67.0
+    confs[5:15] = 0.85
+    # 0.03s low-confidence +18st silence-floor noise blip inside [15..28) gap
+    midi_vals[20:23] = 85.0
+    confs[20:23] = 0.52
+    midi_vals[28:55] = 67.0
+    confs[28:55] = 0.88
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    res = segment_pitch_contour(contour, tempo_bpm=129.2, grid_subdivision=16, detail_level="clean")
+    assert len(res.notes) == 2, f"Expected 2 separate G4 notes without gap welding, got {res.notes}"
+    assert res.notes[0].end_sec <= 0.17
+    assert res.notes[1].start_sec >= 0.26
+
+
 def test_snap_midi_to_key_scale_accidental_tol_and_chord_pcs_protection() -> None:
     """Wider 0.22st tol preserves +-22c chromatics, and chord_pcs protects out-of-key chord tones."""
     c_major_pcs = frozenset({0, 2, 4, 5, 7, 9, 11})

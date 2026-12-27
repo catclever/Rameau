@@ -203,7 +203,7 @@ def _is_metadata_line(text: str, start_sec: float) -> bool:
         return True
     if _EN_CREDIT_COLON_RE.match(stripped):
         return True
-    if start_sec <= 0.5 and " - " in stripped:
+    if start_sec <= 5.0 and " - " in stripped:
         left, right = stripped.split(" - ", 1)
         if left.strip() and right.strip():
             return True
