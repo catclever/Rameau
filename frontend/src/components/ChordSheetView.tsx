@@ -121,6 +121,51 @@ function formatOctaveDots(octaveShift: number): { hi: number; lo: number } {
   };
 }
 
+function ScoopGlyph({
+  direction,
+  className = "",
+}: {
+  direction: "up" | "down" | "passing";
+  className?: string;
+}) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+      className={`h-[11px] w-[11px] shrink-0 ${className}`}
+    >
+      {direction === "up" && (
+        <path
+          d="M1.5 9.8 Q 5.2 9.4 9.6 2.6 M6.6 2.8 L9.8 2.2 L10.1 5.4"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      )}
+      {direction === "down" && (
+        <path
+          d="M1.5 2.2 Q 5.2 2.6 9.6 9.4 M6.6 9.2 L9.8 9.8 L10.1 6.6"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      )}
+      {direction === "passing" && (
+        <path
+          d="M1.5 6 L9.8 6 M7.0 3.1 L10.0 6 L7.0 8.9"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      )}
+    </svg>
+  );
+}
+
 function JianpuNoteRibbon({
   note,
   leftPct,
@@ -130,6 +175,7 @@ function JianpuNoteRibbon({
   onSeek,
   variant = "vocal",
   topClass = "top-0.5 bottom-0.5",
+  showVocalNuance = false,
 }: {
   note: JianpuNoteResponse;
   leftPct: number;
@@ -139,14 +185,46 @@ function JianpuNoteRibbon({
   onSeek: (sec: number) => void;
   variant?: "vocal" | "instrumental" | "fill" | "bass";
   topClass?: string;
+  showVocalNuance?: boolean;
 }) {
-  const { hi, lo } = formatOctaveDots(note.octave_shift);
+  const isVocalStyleApproach =
+    variant === "vocal" &&
+    (note.style_tag === "scoop" || note.style_tag === "passing");
+  const isVocalOnsetDrift =
+    variant === "vocal" &&
+    (note.style_tag === "flat_onset" || note.style_tag === "sharp_onset");
+  const isDownwardScoop =
+    note.style_tag === "sharp_onset" || Boolean(note.hint?.includes("下行"));
+  const scoopDirection: "up" | "down" | "passing" =
+    note.style_tag === "passing"
+      ? "passing"
+      : isDownwardScoop
+        ? "down"
+        : "up";
+
+  // Default reading view displays the resolved target backbone degree (e.g. 5 / 3)
+  // while keeping a prominent slide cue; reveal raw chromatic degree (#4 / #2) only
+  // when the user enables the "唱腔细节" toggle.
+  const showTargetAsMain =
+    isVocalStyleApproach && !showVocalNuance && Boolean(note.target_degree);
+  const displayDegree = showTargetAsMain
+    ? (note.target_degree as string)
+    : note.degree;
+  const displayOctaveShift = showTargetAsMain
+    ? note.degree.trim() === "7" && note.target_degree?.trim() === "1"
+      ? note.octave_shift + 1
+      : note.degree.trim() === "1" && note.target_degree?.trim() === "7"
+        ? note.octave_shift - 1
+        : note.octave_shift
+    : note.octave_shift;
+
+  const { hi, lo } = formatOctaveDots(displayOctaveShift);
   const rhythm = classifyJianpuRhythm(note.beats);
   const durSec = Math.max(0, note.end_sec - note.start_sec);
   const beatsLabel = Number(note.beats.toFixed(2)).toString();
-  const degreeMatch = JIANPU_DEGREE_RE.exec(note.degree.trim());
+  const degreeMatch = JIANPU_DEGREE_RE.exec(displayDegree.trim());
   const accidental = degreeMatch?.[1] ?? "";
-  const digit = degreeMatch?.[2] ?? note.degree;
+  const digit = degreeMatch?.[2] ?? displayDegree;
   const clampedWidth = Math.max(2.6, Math.min(widthPct, 100 - leftPct));
   // Low-octave dots sit directly beneath the digit; underline bar(s) sit BELOW the low dots.
   const underlineBottomClass =
@@ -162,18 +240,25 @@ function JianpuNoteRibbon({
           ? "-bottom-[7px]"
           : "-bottom-[3px]";
 
-  const isVocalStyleApproach =
-    variant === "vocal" &&
-    (note.style_tag === "scoop" || note.style_tag === "passing");
-  const isVocalOnsetDrift =
-    variant === "vocal" &&
-    (note.style_tag === "flat_onset" || note.style_tag === "sharp_onset");
   const approachArrow =
     note.style_tag === "passing"
       ? "→"
-      : note.hint?.includes("下行")
+      : isDownwardScoop
         ? "↘"
         : "↗";
+  const showLeftSlideCue =
+    (showTargetAsMain || isVocalOnsetDrift) && !isCurrent;
+  const showInlineLeftGlyph = showTargetAsMain || isVocalOnsetDrift;
+  const showNuanceApproachDetail = isVocalStyleApproach && showVocalNuance;
+  const hasCentsLabel =
+    isVocalOnsetDrift &&
+    showVocalNuance &&
+    typeof note.cents_offset === "number" &&
+    clampedWidth >= 5.5;
+  const centsLabel =
+    typeof note.cents_offset === "number"
+      ? `${note.cents_offset > 0 ? "+" : ""}${note.cents_offset}¢`
+      : "";
 
   const colorClasses =
     variant === "instrumental"
@@ -194,17 +279,21 @@ function JianpuNoteRibbon({
             : isPast
               ? "border-l-2 bg-[#3B536E]/25 text-[#3B536E] border-[#3B536E]/70"
               : "border-l-2 bg-[#3B536E]/12 text-[#3B536E]/90 border-[#3B536E]/40 hover:bg-[#3B536E]/25"
-          : isVocalStyleApproach
+          : showNuanceApproachDetail
             ? isCurrent
               ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
               : isPast
-                ? "border border-dashed bg-patina/15 text-patina/85 border-patina/60"
-                : "border border-dashed bg-patina/[0.06] text-patina/75 border-patina/45 hover:bg-patina/15"
-            : isCurrent
-              ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
-              : isPast
-                ? "border-l-2 bg-patina/25 text-patina border-patina/70"
-                : "border-l-2 bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
+                ? "border-[1.5px] border-dashed bg-patina/20 text-patina border-patina/80"
+                : "border-[1.5px] border-dashed bg-patina/[0.10] text-patina border-patina/75 hover:bg-patina/18"
+            : showLeftSlideCue
+              ? isPast
+                ? "border-l-[2.5px] bg-patina/25 text-patina border-l-[#B37422]/90"
+                : "border-l-[2.5px] bg-patina/12 text-patina/95 border-l-[#B37422]/85 hover:bg-patina/25"
+              : isCurrent
+                ? "border-l-2 bg-patina text-white border-patina font-bold z-10 shadow-2xs"
+                : isPast
+                  ? "border-l-2 bg-patina/25 text-patina border-patina/70"
+                  : "border-l-2 bg-patina/12 text-patina/90 border-patina/40 hover:bg-patina/25";
 
   const rolePrefix =
     variant === "instrumental"
@@ -214,7 +303,11 @@ function JianpuNoteRibbon({
         : variant === "bass"
           ? "贝斯"
           : "人声";
-  const hintPart = note.hint ? ` · ${note.hint}` : "";
+  const hintPart = showTargetAsMain
+    ? `（原唱 ${note.degree}${note.hint ? ` · ${note.hint}` : ""}）`
+    : note.hint
+      ? ` · ${note.hint}`
+      : "";
 
   return (
     <button
@@ -223,13 +316,25 @@ function JianpuNoteRibbon({
         e.stopPropagation();
         onSeek(note.start_sec);
       }}
-      title={`${rolePrefix} ${note.degree}${hintPart} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
+      title={`${rolePrefix} ${displayDegree}${hintPart} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
         left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
         width: `${clampedWidth}%`,
       }}
       className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors ${colorClasses}`}
     >
+      {/* Prominent scoop/slide glyph preceding the resolved target note or onset-drift note */}
+      {showInlineLeftGlyph && (
+        <ScoopGlyph
+          direction={scoopDirection}
+          className={
+            isCurrent
+              ? "text-white/95"
+              : "text-[#B37422]"
+          }
+        />
+      )}
+
       {/* Traditional printed Jianpu note symbol: hi-dots -> digit -> lo-dots -> underline(s) */}
       <span className="inline-flex items-center shrink-0 leading-none">
         {accidental && (
@@ -307,22 +412,26 @@ function JianpuNoteRibbon({
         </span>
       )}
 
-      {/* Non-collapsing vocal style cues (Option B) */}
-      {isVocalStyleApproach && note.target_degree && clampedWidth >= 5.5 && (
+      {/* Vocal nuance details (shown only when "唱腔细节" view toggle is enabled) */}
+      {showNuanceApproachDetail && note.target_degree && clampedWidth >= 4.2 && (
         <span
           aria-hidden="true"
-          className="text-[9px] opacity-75 ml-auto shrink-0 leading-none"
+          className={`ml-auto inline-flex shrink-0 items-center gap-0.5 text-[9.5px] font-semibold leading-none ${
+            isCurrent ? "text-white/95" : "text-[#B37422]"
+          }`}
         >
           {approachArrow}
           {note.target_degree}
         </span>
       )}
-      {isVocalOnsetDrift && clampedWidth >= 4.0 && (
+      {hasCentsLabel && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute right-0.5 top-0.5 text-[8px] opacity-55 leading-none"
+          className={`ml-auto shrink-0 text-[8.5px] font-semibold leading-none tabular-nums ${
+            isCurrent ? "text-white/90" : "text-[#B37422]/90"
+          }`}
         >
-          {note.style_tag === "flat_onset" ? "↗" : "↘"}
+          {centsLabel}
         </span>
       )}
     </button>
@@ -389,6 +498,7 @@ export function ChordSheetView({
   const [showChords, setShowChords] = useState(true);
   const [showLeadJianpu, setShowLeadJianpu] = useState(true);
   const [showFillJianpu, setShowFillJianpu] = useState(true);
+  const [showVocalNuance, setShowVocalNuance] = useState(false);
   const [showBassJianpu, setShowBassJianpu] = useState(false);
   const [showLyrics, setShowLyrics] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -740,6 +850,11 @@ export function ChordSheetView({
     sheet.has_fill_jianpu ||
       sheet.lines.some((l) => (l.fill_jianpu_notes?.length ?? 0) > 0),
   );
+  const hasVocalNuance = sheet.lines.some(
+    (l) =>
+      (l.lead_jianpu_notes?.some((n) => Boolean(n.style_tag)) ?? false) ||
+      (l.jianpu_notes?.some((n) => Boolean(n.style_tag)) ?? false),
+  );
   const hasBassJianpu = Boolean(
     sheet.has_bass_jianpu ||
       sheet.lines.some((l) => (l.bass_jianpu_notes?.length ?? 0) > 0),
@@ -907,6 +1022,7 @@ export function ChordSheetView({
                   onSeek={onSeek}
                   variant={variant}
                   topClass={topClass}
+                  showVocalNuance={showVocalNuance}
                 />
               );
             })}
@@ -1629,6 +1745,23 @@ export function ChordSheetView({
               }`}
             >
               句尾加花
+            </button>
+          )}
+
+          {/* Vocal Nuance View toggle ('唱腔细节', default OFF) */}
+          {hasVocalNuance && (
+            <button
+              type="button"
+              aria-pressed={showVocalNuance}
+              onClick={() => setShowVocalNuance((v) => !v)}
+              title="默认显示骨干目标音（如 5 / 3）与滑音弧线；开启后还原原唱半音趋近（如 #4 / #2）及起音音分偏差"
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                showVocalNuance
+                  ? "border-dashed border-patina/70 bg-patina-tint text-patina"
+                  : "border-stone bg-paper text-muted hover:text-ink"
+              }`}
+            >
+              唱腔细节
             </button>
           )}
 
