@@ -225,7 +225,11 @@ function JianpuNoteRibbon({
   const degreeMatch = JIANPU_DEGREE_RE.exec(displayDegree.trim());
   const accidental = degreeMatch?.[1] ?? "";
   const digit = degreeMatch?.[2] ?? displayDegree;
-  const clampedWidth = Math.max(2.6, Math.min(widthPct, 100 - leftPct));
+  // Clip left & right overhangs against the visible [0, 100]% lane bounds so
+  // slightly anticipated pickup notes (leftPct < 0) don't shift right and overlap the next note.
+  const visibleLeft = Math.max(0, Math.min(leftPct, 97.5));
+  const visibleRight = Math.min(100, leftPct + widthPct);
+  const clampedWidth = Math.max(2.6, Math.min(visibleRight - visibleLeft, 100 - visibleLeft));
   // Low-octave dots sit directly beneath the digit; underline bar(s) sit BELOW the low dots.
   const underlineBottomClass =
     rhythm.underline === 2
@@ -318,7 +322,7 @@ function JianpuNoteRibbon({
       }}
       title={`${rolePrefix} ${displayDegree}${hintPart} · ${rhythm.label} (${beatsLabel}拍 · ${durSec.toFixed(2)}s)`}
       style={{
-        left: `${Math.max(0, Math.min(leftPct, 97.5))}%`,
+        left: `${visibleLeft}%`,
         width: `${clampedWidth}%`,
       }}
       className={`absolute ${topClass} flex items-center gap-0.5 rounded-sm px-1 text-left font-mono text-xs tabular-nums overflow-hidden transition-colors ${colorClasses}`}
