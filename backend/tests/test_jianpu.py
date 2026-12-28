@@ -972,3 +972,66 @@ def test_chord_sheet_preserves_vocal_style_hints_across_transposition() -> None:
     assert len(line2_lead) == 2
     assert line2_lead[0].source == "vocal"
     assert line2_lead[0].style_tag is None
+
+
+@pytest.mark.skipif(not _has_numpy(), reason="numpy is not installed")
+def test_quantizer_stabilizes_8th_note_rhythm_and_rescues_shattered_syllable() -> None:
+    """Short consonant gaps preserve 8th-note rhythm parity & shattered 0.11s syllables survive."""
+    import numpy as np
+
+    # 1. Two parallel 6-note phrases at 129.2 BPM (beat = 0.4644s) with 140-190ms vowels
+    #    separated by 40-80ms unvoiced consonant gaps -> all 5 leading notes must quantize
+    #    consistently to 0.50-beat 8th notes instead of jittering between 0.25 and 0.50!
+    from rameau.engines.quantizer import _quantize_note_grid
+
+    phrase_a = [
+        (9.88, 10.04, 71, 71.2, 0.87),
+        (10.12, 10.31, 69, 68.6, 0.86),
+        (10.33, 10.51, 67, 67.0, 0.82),
+        (10.63, 10.77, 66, 65.7, 0.83),
+        (10.81, 10.96, 64, 64.1, 0.81),
+        (10.99, 11.51, 62, 62.0, 0.91),
+    ]
+    phrase_b = [
+        (13.61, 13.75, 71, 71.0, 0.90),
+        (13.81, 13.98, 69, 69.5, 0.87),
+        (14.03, 14.18, 67, 66.8, 0.83),
+        (14.22, 14.41, 66, 65.2, 0.86),
+        (14.44, 14.71, 64, 63.3, 0.79),
+        (14.72, 15.17, 61, 61.2, 0.87),
+    ]
+    qa = _quantize_note_grid(phrase_a, tempo_bpm=129.2, grid_subdivision=16)
+    qb = _quantize_note_grid(phrase_b, tempo_bpm=129.2, grid_subdivision=16)
+    assert [n.beats for n in qa] == [0.5, 0.5, 0.5, 0.5, 0.5, 1.0]
+    assert [n.beats for n in qb] == [0.5, 0.5, 0.5, 0.5, 0.5, 1.0]
+
+    # Genuine rapid 16th notes (0.08s vowel + 0.03s gap = 0.11s = 0.24b) remain 0.25b!
+    rapid_16ths = [
+        (0.00, 0.08, 69, 69.0, 0.85),
+        (0.11, 0.19, 69, 69.0, 0.85),
+        (0.22, 0.45, 69, 69.0, 0.85),
+    ]
+    q16 = _quantize_note_grid(rapid_16ths, tempo_bpm=129.2, grid_subdivision=16)
+    assert [n.beats for n in q16[:2]] == [0.25, 0.25]
+
+    # 2. A single 0.11s syllable with a brief 10ms unvoiced frame + 0.9st pitch dip in the middle
+    #    (50ms @ 67.6 + 30ms @ 66.7 + 10ms dip + 20ms @ 67.9) must coalesce and survive clean mode!
+    times = np.arange(60, dtype=np.float64) * 0.01
+    midi_vals = np.zeros(60, dtype=np.float64)
+    midi_vals[10:15] = 67.65
+    midi_vals[15:18] = 66.75
+    # frame 18 is 10ms unvoiced dip
+    midi_vals[19:21] = 67.90
+    midi_vals[32:50] = 66.00  # next syllable after 0.11s gap
+    freqs = np.where(midi_vals > 0.0, 440.0 * np.power(2.0, (midi_vals - 69.0) / 12.0), 0.0)
+    confs = np.where(midi_vals > 0.0, 0.80, 0.0)
+    contour = np.column_stack((times, freqs, confs)).astype(np.float32)
+
+    res = segment_pitch_contour(
+        contour,
+        tempo_bpm=129.2,
+        grid_subdivision=16,
+        detail_level="clean",
+        key_name="D Major",
+    )
+    assert [n.midi for n in res.notes] == [67, 66]

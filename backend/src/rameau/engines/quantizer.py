@@ -537,20 +537,43 @@ def _quantize_note_grid(
 ) -> list[NoteEvent]:
     """Snap segmented notes onto a non-overlapping rhythmic beat grid."""
     beats_per_sec = tempo_bpm / 60.0
+    beat_sec = 60.0 / tempo_bpm
     step_beats = 4.0 / float(grid_subdivision)
+    max_consonant_gap_sec = min(0.12, 0.30 * beat_sec)
 
     snapped: list[list[Any]] = []
-    for start_sec, end_sec, midi_int, raw_midi, conf in raw_notes:
+    n_notes = len(raw_notes)
+    for idx, (start_sec, end_sec, midi_int, raw_midi, conf) in enumerate(raw_notes):
         raw_start_beat = max(0.0, start_sec * beats_per_sec)
         raw_dur_beats = max(0.0, (end_sec - start_sec) * beats_per_sec)
+        eff_dur_beats = raw_dur_beats
+
+        # On 16th-note grids, brief unvoiced consonant closures (<=120ms) between
+        # consecutive syllables shorten 8th-note vowels right onto the 0.375b rounding
+        # boundary, causing identical phrases to jitter between 16th and 8th notes.
+        # Credit the short consonant gap ONLY for borderline [0.25b, 0.50b) notes,
+        # capped strictly at 0.50b so real 16ths (<0.25b) and >=8th notes stay untouched.
+        if (
+            step_beats <= 0.25 + 1e-9
+            and 0.25 <= raw_dur_beats < 0.50
+            and idx + 1 < n_notes
+        ):
+            next_start_sec = raw_notes[idx + 1][0]
+            gap_sec = next_start_sec - end_sec
+            if 0.0 < gap_sec <= max_consonant_gap_sec:
+                ioi_beats = (next_start_sec - start_sec) * beats_per_sec
+                if ioi_beats >= 0.375:
+                    eff_dur_beats = min(0.50, ioi_beats)
+
         q_start = round(raw_start_beat / step_beats) * step_beats
-        q_beats = max(step_beats, round(raw_dur_beats / step_beats) * step_beats)
+        q_beats = max(step_beats, round(eff_dur_beats / step_beats) * step_beats)
 
         if snapped:
             prev = snapped[-1]
             prev_start = float(prev[5])
             prev_beats = float(prev[6])
             prev_end = prev_start + prev_beats
+            raw_ioi_beats = (start_sec - float(prev[0])) * beats_per_sec
 
             if q_start <= prev_start + 1e-9:
                 # Two notes snapped onto the same beat slot: keep prev >= step and advance curr.
@@ -558,9 +581,20 @@ def _quantize_note_grid(
                     prev[6] = step_beats
                 q_start = prev_start + float(prev[6])
             elif q_start < prev_end - 1e-9:
-                # Trim previous note's quantized duration so it meets q_start cleanly.
-                prev[6] = max(step_beats, q_start - prev_start)
-                q_start = prev_start + float(prev[6])
+                # If prev is an 8th note (0.50b) backed by a genuine >=0.375b IOI and
+                # opposite-direction rounding pinched the gap by one 16th step, advance
+                # q_start instead of crushing prev down to a 16th note.
+                if (
+                    step_beats <= 0.25 + 1e-9
+                    and abs(prev_beats - 0.50) < 1e-6
+                    and raw_ioi_beats >= 0.375
+                    and (prev_end - q_start) <= step_beats + 1e-9
+                ):
+                    q_start = prev_end
+                else:
+                    # Trim previous note's quantized duration so it meets q_start cleanly.
+                    prev[6] = max(step_beats, q_start - prev_start)
+                    q_start = prev_start + float(prev[6])
 
         snapped.append([start_sec, end_sec, midi_int, raw_midi, conf, q_start, q_beats])
 
@@ -764,6 +798,86 @@ def _coalesce_vibrato_segments(
                     merged_idx: list[int] = []
                     for k in range(i, j):
                         merged_idx.extend(segments[k])
+                    out.append(merged_idx)
+                    i = j
+                    continue
+        out.append(segments[i])
+        i += 1
+    return out
+
+
+def _coalesce_shattered_short_syllables(
+    segments: list[list[int]],
+    times: Any,
+    midi_track: Any,
+    hop_sec: float,
+    onset_times: list[float],
+    *,
+    min_note_sec: float,
+    confs: Any | None = None,
+    local_rms: Any | None = None,
+    p90_rms: float | None = None,
+) -> list[list[int]]:
+    """Re-merge contiguous sub-threshold micro-fragments of a single short gliding syllable.
+
+    Only touches runs where EVERY fragment is strictly shorter than `min_note_sec` (so
+    already-surviving notes are never altered), separated by <=0.02s, spanning <=1.65st,
+    totaling [min(0.09, min_note_sec), 0.16s], with strong confidence (>=0.72), audible
+    vocal energy (>=0.35 * p90_rms), and no two distinct audio onsets >=0.06s apart.
+    """
+    if len(segments) < 2:
+        return segments
+    np = _import_numpy()
+    frag_ceil = min(0.095, float(min_note_sec))
+    out: list[list[int]] = []
+    i = 0
+    n = len(segments)
+    while i < n:
+        s_i = segments[i]
+        t_start = float(times[s_i[0]])
+        t_end = float(times[s_i[-1]]) + hop_sec
+        if (t_end - t_start) < frag_ceil:
+            j = i + 1
+            m_first = float(np.median(midi_track[s_i]))
+            run_min = m_first
+            run_max = m_first
+            while j < n:
+                s_j = segments[j]
+                t_js = float(times[s_j[0]])
+                t_je = float(times[s_j[-1]]) + hop_sec
+                d_j = t_je - t_js
+                gap = max(0.0, t_js - t_end)
+                if d_j >= frag_ceil or gap > 0.02 or (t_je - t_start) > 0.16:
+                    break
+                m_j = float(np.median(midi_track[s_j]))
+                cand_min = min(run_min, m_j)
+                cand_max = max(run_max, m_j)
+                if (cand_max - cand_min) > 1.65:
+                    break
+                if onset_times:
+                    lo = bisect.bisect_left(onset_times, t_start - 0.02)
+                    hi = bisect.bisect_right(onset_times, t_je + 0.02)
+                    if (hi - lo) >= 2 and (onset_times[hi - 1] - onset_times[lo]) >= 0.06:
+                        break
+                run_min = cand_min
+                run_max = cand_max
+                t_end = t_je
+                j += 1
+
+            total_dur = t_end - t_start
+            if j - i >= 2 and total_dur >= min(0.09, float(min_note_sec)):
+                merged_idx: list[int] = []
+                for k in range(i, j):
+                    merged_idx.extend(segments[k])
+                conf_ok = True
+                if confs is not None:
+                    c_arr = np.asarray(confs[merged_idx], dtype=np.float64)
+                    c_arr = np.clip(np.where(np.isfinite(c_arr), c_arr, 0.0), 0.0, 1.0)
+                    conf_ok = float(np.median(c_arr)) >= 0.72
+                rms_ok = True
+                if local_rms is not None and p90_rms is not None and p90_rms > 1e-6:
+                    rms_ok = float(np.max(local_rms[merged_idx])) >= 0.35 * p90_rms
+                if conf_ok and rms_ok:
                     out.append(merged_idx)
                     i = j
                     continue
@@ -1253,6 +1367,18 @@ def segment_pitch_contour(
         hop_sec,
         onset_times,
     )
+    if detail_level == "clean":
+        candidate_segments = _coalesce_shattered_short_syllables(
+            candidate_segments,
+            times,
+            midi_track,
+            hop_sec,
+            onset_times,
+            min_note_sec=effective_min_note_sec,
+            confs=confs,
+            local_rms=local_rms,
+            p90_rms=p90_rms,
+        )
 
     refined_segments: list[list[int]] = []
     rms_valley_splits: list[float] = []
